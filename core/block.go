@@ -21,7 +21,7 @@ type Header struct {
 
 type Block struct {
 	*Header
-	Transactions []Transaction
+	Transactions []*Transaction
 	Validator    crypto.PublicKey
 	Signature    *crypto.Signature
 	Hash         types.Hash
@@ -34,7 +34,7 @@ func (h *Header) Bytes() []byte {
 	return buf.Bytes()
 }
 
-func NewBlockFormPreHeader(prevHeader *Header, trs []Transaction) (*Block, error) {
+func NewBlockFormPreHeader(prevHeader *Header, trs []*Transaction) (*Block, error) {
 	dataHash, err := CalculateDataHash(trs)
 	if err != nil {
 		return nil, err
@@ -50,7 +50,7 @@ func NewBlockFormPreHeader(prevHeader *Header, trs []Transaction) (*Block, error
 }
 
 func (b *Block) AddTransaction(tx *Transaction) {
-	b.Transactions = append(b.Transactions, *tx)
+	b.Transactions = append(b.Transactions, tx)
 }
 
 func (b *Block) Sign(privateKey crypto.PrivateKey) error {
@@ -89,7 +89,7 @@ func (b *Block) Verify() error {
 	return nil
 }
 
-func NewBlock(h *Header, trs []Transaction) (*Block, error) {
+func NewBlock(h *Header, trs []*Transaction) (*Block, error) {
 	return &Block{
 		Header:       h,
 		Transactions: trs,
@@ -111,7 +111,7 @@ func (b *Block) Encode(enc Encoder[*Block]) error {
 	return enc.Encode(b)
 }
 
-func CalculateDataHash(trs []Transaction) (types.Hash, error) {
+func CalculateDataHash(trs []*Transaction) (types.Hash, error) {
 	var buf = bytes.Buffer{}
 	for _, tr := range trs {
 		if err := tr.Encode(NewGobTxEncoder(&buf)); err != nil {

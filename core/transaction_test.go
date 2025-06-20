@@ -36,15 +36,15 @@ func TestTxEncodeDecode(t *testing.T) {
 	txDecode := new(Transaction)
 	assert.Nil(t, txDecode.Decode(NewGobTxDecoder(buf)))
 
-	assert.Equal(t, &tx, txDecode)
+	assert.Equal(t, tx, txDecode)
 
 }
 
-func randomTxWithSignature(t *testing.T) Transaction {
+func randomTxWithSignature(t *testing.T) *Transaction {
 	privateKey := crypto.GeneratePrivateKey()
 	tx := Transaction{
 		Data: []byte("Hello duanml"),
 	}
 	assert.Nil(t, tx.Sign(privateKey))
-	return tx
+	return &tx
 }

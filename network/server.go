@@ -178,7 +178,10 @@ func (s *Server) createNewBlock() error {
 	if err != nil {
 		return err
 	}
-	block, err := core.NewBlockFormPreHeader(currentHeader, nil)
+
+	trs := s.memTxpool.Transactions()
+
+	block, err := core.NewBlockFormPreHeader(currentHeader, trs)
 	if err != nil {
 		return err
 	}

@@ -37,3 +37,23 @@ func TestVM(t *testing.T) {
 	// assert.Equal(t, value, int64(5))
 
 }
+
+func TestVMMul(t *testing.T) {
+	data := []byte{0x02, 0xa, 0x02, 0xa, 0xea}
+	constractState := NewState()
+	vm := NewVm(data, constractState)
+	assert.Nil(t, vm.Run())
+
+	value := vm.stack.Pop().(int)
+	assert.Equal(t, value, 4)
+}
+
+func TestVMDiv(t *testing.T) {
+	data := []byte{0x04, 0xa, 0x02, 0xa, 0xfd}
+	constractState := NewState()
+	vm := NewVm(data, constractState)
+	assert.Nil(t, vm.Run())
+
+	value := vm.stack.Pop().(int)
+	assert.Equal(t, value, 2)
+}

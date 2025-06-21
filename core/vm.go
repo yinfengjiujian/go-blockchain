@@ -112,17 +112,30 @@ func (vm *VM) Exec(instr Instruction) error {
 		}
 		vm.stack.Push(b)
 
+	case InstrAdd:
+		a := vm.stack.Pop().(int)
+		b := vm.stack.Pop().(int)
+		c := a + b
+		vm.stack.Push(c)
+
 	case InstrSub:
 		a := vm.stack.Pop().(int)
 		b := vm.stack.Pop().(int)
 		c := a - b
 		vm.stack.Push(c)
 
-	case InstrAdd:
+	case InstrMul:
 		a := vm.stack.Pop().(int)
 		b := vm.stack.Pop().(int)
-		c := a + b
+		c := a * b
 		vm.stack.Push(c)
+
+	case InstrDiv:
+		b := vm.stack.Pop().(int)
+		a := vm.stack.Pop().(int)
+		c := a / b
+		vm.stack.Push(c)
+
 	}
 	return nil
 }

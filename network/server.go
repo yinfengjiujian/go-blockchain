@@ -40,19 +40,20 @@ func NewService(opt ServerOpts) (*Server, error) {
 	if opt.RPCDecodeFunc == nil {
 		opt.RPCDecodeFunc = DefaultRPCDecodeFunc
 	}
+
 	if opt.Logger == nil {
 		opt.Logger = log.NewLogfmtLogger(os.Stderr)
 		opt.Logger = log.With(opt.Logger, "ID", opt.ID)
 	}
 
-	chain, err := core.NewBlockChain(genesisBlock())
+	chain, err := core.NewBlockChain(opt.Logger, genesisBlock())
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{
 		ServerOpts:  opt,
 		chain:       chain,
-		memTxpool:   NewTxPool(),
+		memTxpool:   NewTxPool(1000),
 		isValidator: opt.PrivateKey != nil,
 		rpcChannel:  make(chan RPC, 1024),
 		quitChannel: make(chan struct{}, 1),
@@ -111,7 +112,17 @@ func (s *Server) ProcessorMessage(msg *DecodedMessage) error {
 	switch t := msg.Data.(type) {
 	case *core.Transaction:
 		return s.ProcessorTransaction(t)
+	case *core.Block:
+		return s.ProcessorBlock(t)
 	}
+	return nil
+}
+
+func (s *Server) ProcessorBlock(block *core.Block) error {
+	if err := s.chain.AddBlock(block); err != nil {
+		return err
+	}
+	go s.BroadcastBlock(block)
 	return nil
 }
 
@@ -119,7 +130,7 @@ func (s *Server) ProcessorTransaction(tx *core.Transaction) error {
 
 	hash := tx.Hash(core.TxHasher{})
 
-	if s.memTxpool.Has(hash) {
+	if s.memTxpool.Contains(hash) {
 		return nil
 	}
 
@@ -129,16 +140,29 @@ func (s *Server) ProcessorTransaction(tx *core.Transaction) error {
 
 	tx.SetFirstSeen(time.Now().UnixNano())
 
-	s.Logger.Log(
-		"msg", "add new tx to memTxPool",
-		"hash", hash,
-		"mempool length", s.memTxpool.Len(),
-	)
+	// s.Logger.Log(
+	// 	"msg", "adding new tx to mempool",
+	// 	"hash", hash,
+	// 	"mempoolPending", s.memTxpool.PendingCount(),
+	// )
 
 	// 广播消息
 	go s.BroadcastTx(tx)
 
-	return s.memTxpool.Add(tx)
+	s.memTxpool.Add(tx)
+
+	return nil
+}
+
+func (s *Server) BroadcastBlock(b *core.Block) error {
+	buf := &bytes.Buffer{}
+	if err := b.Encode(core.NewGobBlockEncoder(buf)); err != nil {
+		return err
+	}
+
+	msg := NewMessage(MessageTypeBlock, buf.Bytes())
+
+	return s.Broadcast(msg.Bytes())
 }
 
 func (s *Server) BroadcastTx(tr *core.Transaction) error {
@@ -179,7 +203,7 @@ func (s *Server) createNewBlock() error {
 		return err
 	}
 
-	trs := s.memTxpool.Transactions()
+	trs := s.memTxpool.Pending()
 
 	block, err := core.NewBlockFormPreHeader(currentHeader, trs)
 	if err != nil {
@@ -193,6 +217,11 @@ func (s *Server) createNewBlock() error {
 	if err := s.chain.AddBlock(block); err != nil {
 		return err
 	}
+
+	s.memTxpool.ClearPending()
+
+	go s.BroadcastBlock(block)
+
 	return nil
 }
 
@@ -201,7 +230,7 @@ func genesisBlock() *core.Block {
 		Version:   1,
 		DataHash:  types.Hash{},
 		Height:    0,
-		Timestamp: time.Now().UnixNano(),
+		Timestamp: 000000,
 	}
 
 	b, _ := core.NewBlock(header, nil)

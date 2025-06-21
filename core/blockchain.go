@@ -4,20 +4,24 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/sirupsen/logrus"
+	"github.com/go-kit/log"
 )
 
 type BlockChain struct {
-	headers   []*Header
-	store     Storage
-	validator Validator
-	lock      sync.RWMutex
+	logger        log.Logger
+	headers       []*Header
+	store         Storage
+	validator     Validator
+	lock          sync.RWMutex
+	contractState *State // TODO make this an interface
 }
 
-func NewBlockChain(genesis *Block) (*BlockChain, error) {
+func NewBlockChain(logger log.Logger, genesis *Block) (*BlockChain, error) {
 	bc := &BlockChain{
-		headers: []*Header{},
-		store:   NewMemoryStore(),
+		headers:       []*Header{},
+		store:         NewMemoryStore(),
+		logger:        logger,
+		contractState: NewState(),
 	}
 	bc.validator = NewBlockValidator(bc)
 
@@ -35,6 +39,26 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 	if err := bc.validator.ValidateBlock(b); err != nil {
 		return err
 	}
+
+	// run vm code
+	for _, tr := range b.Transactions {
+		bc.logger.Log(
+			"msg", "executing code",
+			"len", len(tr.Data),
+			"hash", tr.Hash(&TxHasher{}),
+		)
+		vm := NewVm(tr.Data, bc.contractState)
+		if err := vm.Run(); err != nil {
+			return err
+		}
+
+		fmt.Printf("STATE: %+v\n", vm.contractState)
+
+		result := vm.stack.Pop()
+		fmt.Printf("VM-RESULT: %+v\n", result)
+
+	}
+
 	return bc.addBlockWithoutValidation(b)
 }
 
@@ -66,10 +90,12 @@ func (bc *BlockChain) addBlockWithoutValidation(b *Block) error {
 	defer bc.lock.Unlock()
 	bc.headers = append(bc.headers, b.Header)
 
-	logrus.WithFields(logrus.Fields{
-		"height": b.Height,
-		"hash":   b.HashBlock(BlockHasher{}),
-	}).Info("adding new Block")
+	bc.logger.Log(
+		"msg", "new block",
+		"hash", b.HashBlock(BlockHasher{}),
+		"height", b.Height,
+		"Transactions", len(b.Transactions),
+	)
 
 	return bc.store.Put(b)
 }

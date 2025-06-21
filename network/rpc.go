@@ -12,8 +12,9 @@ import (
 type MessageType byte
 
 const (
-	MessageTypeTx   MessageType = 0x62
-	MessageTypeBock MessageType = 0x2
+	MessageTypeTx        MessageType = 0x1
+	MessageTypeBlock     MessageType = 0x2
+	MessageTypeGetBlocks MessageType = 0x3
 )
 
 type RPC struct {
@@ -52,11 +53,6 @@ func DefaultRPCDecodeFunc(rpc RPC) (*DecodedMessage, error) {
 		return nil, fmt.Errorf("failed to decode message from %s: %s", rpc.Form, err)
 	}
 
-	// logrus.WithFields(logrus.Fields{
-	// 	"from": rpc.Form,
-	// 	"type": msg.Header,
-	// }).Info("new incoming message")
-
 	switch msg.Header {
 	case MessageTypeTx:
 		tr := new(core.Transaction)
@@ -66,6 +62,15 @@ func DefaultRPCDecodeFunc(rpc RPC) (*DecodedMessage, error) {
 		return &DecodedMessage{
 			From: rpc.Form,
 			Data: tr,
+		}, nil
+	case MessageTypeBlock:
+		block := new(core.Block)
+		if err := block.Decode(core.NewGobBlockDecoder(bytes.NewReader(msg.Data))); err != nil {
+			return nil, err
+		}
+		return &DecodedMessage{
+			From: rpc.Form,
+			Data: block,
 		}, nil
 	default:
 		return nil, fmt.Errorf("invalid message header %x", msg.Header)

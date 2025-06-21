@@ -25,7 +25,8 @@ func (bv *BlockValidator) ValidateBlock(b *Block) error {
 
 	// 加入的区块必须是当前区块的高度 + 1 的 块，否则不行
 	if b.Height != bv.bc.Height()+1 {
-		return fmt.Errorf("block (%s) too high", b.HashBlock(BlockHasher{}))
+		return fmt.Errorf("block (%s) with height (%d) is too high => current height (%d)", b.HashBlock(BlockHasher{}),
+			b.Height, bv.bc.Height())
 	}
 
 	// 获取当前加入区块的Header

@@ -3,6 +3,7 @@ package core
 import (
 	"testing"
 
+	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/yinfengjiujian/blockChain/types"
 )
@@ -15,7 +16,8 @@ func TestNewBlockChain(t *testing.T) {
 }
 
 func NewBlockChainWithGenesis(t *testing.T) *BlockChain {
-	bc, err := NewBlockChain(randomBlock(t, 0, types.Hash{}))
+
+	bc, err := NewBlockChain(log.NewNopLogger(), randomBlock(t, 0, types.Hash{}))
 	assert.Nil(t, err)
 	return bc
 }

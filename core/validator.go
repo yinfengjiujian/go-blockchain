@@ -1,6 +1,11 @@
 package core
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+var ErrBlockKnown = errors.New("block already known")
 
 type Validator interface {
 	ValidateBlock(b *Block) error
@@ -20,7 +25,8 @@ func NewBlockValidator(bc *BlockChain) *BlockValidator {
 func (bv *BlockValidator) ValidateBlock(b *Block) error {
 	// 不能加入高度比当前区块低  的 区块
 	if bv.bc.HasBlock(b.Height) {
-		return fmt.Errorf("chain already contains block (%d) with hash (%s)", b.Height, b.HashBlock(BlockHasher{}))
+		// return fmt.Errorf("chain already contains block (%d) with hash (%s)", b.Height, b.HashBlock(BlockHasher{}))
+		return ErrBlockKnown
 	}
 
 	// 加入的区块必须是当前区块的高度 + 1 的 块，否则不行

@@ -3,21 +3,22 @@ package network
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"sync"
 )
 
 type LocalTransport struct {
-	addr        NetAddr
-	peers       map[NetAddr]*LocalTransport
+	addr        net.Addr
+	peers       map[net.Addr]*LocalTransport
 	lock        sync.RWMutex
 	messageChan chan RPC
 }
 
-func NewLocalTransport(addr NetAddr) Transport {
+func NewLocalTransport(addr net.Addr) Transport {
 	return &LocalTransport{
 		addr:        addr,
 		messageChan: make(chan RPC, 1024),
-		peers:       make(map[NetAddr]*LocalTransport),
+		peers:       make(map[net.Addr]*LocalTransport),
 	}
 }
 
@@ -32,9 +33,13 @@ func (t *LocalTransport) Connect(transport Transport) error {
 	return nil
 }
 
-func (t *LocalTransport) SendMessage(to NetAddr, payload []byte) error {
+func (t *LocalTransport) SendMessage(to net.Addr, payload []byte) error {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
+	if t.addr == to {
+		// 如果自己发送消息给自己，就没必要了，直接返回
+		return nil
+	}
 	transport, ok := t.peers[to]
 	if !ok {
 		return fmt.Errorf("%s: could not send message to unknown peer %s", t.addr, to)
@@ -55,6 +60,6 @@ func (t *LocalTransport) Broadcast(payload []byte) error {
 	return nil
 }
 
-func (t *LocalTransport) Addr() NetAddr {
+func (t *LocalTransport) Addr() net.Addr {
 	return t.addr
 }

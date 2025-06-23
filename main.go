@@ -24,9 +24,16 @@ func main() {
 	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil)
 	go remoteTwo.Start()
 
-	time.Sleep(4 * time.Second)
+	go func() {
+		time.Sleep(20 * time.Second)
+		privaKeyThree := crypto.GeneratePrivateKey()
+		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"})
+		go remoteThree.Start()
+	}()
 
-	tcpClient(":3000")
+	// time.Sleep(4 * time.Second)
+
+	// tcpClient(":3000")
 
 	select {}
 

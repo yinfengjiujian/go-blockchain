@@ -3,16 +3,26 @@ package network
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
+	"sync"
 )
 
 type TCPPeer struct {
-	conn     net.Conn
-	outgoing bool
+	conn         net.Conn
+	outgoing     bool
+	mu           sync.Mutex
+	onDisconnect func(net.Addr)
 }
 
 func (p *TCPPeer) Send(data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	_, err := p.conn.Write(data)
+	if err != nil && p.onDisconnect != nil {
+		p.onDisconnect(p.conn.RemoteAddr())
+	}
 	return err
 }
 
@@ -21,13 +31,24 @@ func (p *TCPPeer) readLoop(rpcCh chan RPC) {
 	for {
 		n, err := p.conn.Read(buf)
 		if err != nil {
-			fmt.Printf("read error :  %s\n", err)
-			continue
+			addr := p.conn.RemoteAddr()
+			if err == io.EOF {
+				fmt.Printf("peer %s closed connection\n", addr)
+			} else {
+				fmt.Printf("read error from %s: %v\n", addr, err)
+			}
+			p.conn.Close()
+			if p.onDisconnect != nil {
+				p.onDisconnect(addr)
+			}
+			return
 		}
-		msg := buf[:n]
+		msgCopy := make([]byte, n)
+		copy(msgCopy, buf[:n])
+
 		rpcCh <- RPC{
 			Form:    p.conn.RemoteAddr(),
-			Payload: bytes.NewBuffer(msg),
+			Payload: bytes.NewBuffer(msgCopy),
 		}
 	}
 
@@ -60,21 +81,6 @@ func (t *TCPTransport) Start() error {
 	return nil
 }
 
-func (t *TCPTransport) readLoop(peer *TCPPeer) {
-	buf := make([]byte, 1024)
-	for {
-		n, err := peer.conn.Read(buf)
-		if err != nil {
-			fmt.Printf("read error :  %s\n", err)
-			continue
-		}
-		msg := buf[:n]
-		fmt.Println(string(msg))
-		// handler message todo
-	}
-
-}
-
 func (t *TCPTransport) AcceptLoop() {
 	for {
 		conn, err := t.listener.Accept()
@@ -87,10 +93,6 @@ func (t *TCPTransport) AcceptLoop() {
 			conn: conn,
 		}
 
-		fmt.Printf("new incoming TCP connection => %+v\n", conn)
-
 		t.peerCh <- peer
-
-		// go t.readLoop(peer)
 	}
 }

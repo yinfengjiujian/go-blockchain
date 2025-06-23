@@ -18,6 +18,7 @@ const (
 	MessageTypeGetBlocks MessageType = 0x3
 	MessageTypeStatus    MessageType = 0x4
 	MessageTypeGetStatus MessageType = 0x5
+	MessageTypeBlocks    MessageType = 0x6
 )
 
 type RPC struct {
@@ -91,6 +92,26 @@ func DefaultRPCDecodeFunc(rpc RPC) (*DecodedMessage, error) {
 		return &DecodedMessage{
 			From: rpc.Form,
 			Data: statusMessage,
+		}, nil
+
+	case MessageTypeGetBlocks:
+		getBlocksMessage := new(GetBlocksMessage)
+		if err := gob.NewDecoder(bytes.NewReader(msg.Data)).Decode(getBlocksMessage); err != nil {
+			return nil, err
+		}
+		return &DecodedMessage{
+			From: rpc.Form,
+			Data: getBlocksMessage,
+		}, nil
+
+	case MessageTypeBlocks:
+		blocks := new(BlocksMessage)
+		if err := gob.NewDecoder(bytes.NewReader(msg.Data)).Decode(blocks); err != nil {
+			return nil, err
+		}
+		return &DecodedMessage{
+			From: rpc.Form,
+			Data: blocks,
 		}, nil
 
 	default:

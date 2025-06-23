@@ -10,6 +10,7 @@ import (
 type BlockChain struct {
 	logger        log.Logger
 	headers       []*Header
+	blocks        []*Block
 	store         Storage
 	validator     Validator
 	lock          sync.RWMutex
@@ -62,6 +63,18 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 	return bc.addBlockWithoutValidation(b)
 }
 
+// 获取指定区块高度的 block 返回
+func (bc *BlockChain) GetBlock(height uint32) (*Block, error) {
+	if height > bc.Height() {
+		return nil, fmt.Errorf("given height (%d) too high", height)
+	}
+
+	bc.lock.Lock()
+	defer bc.lock.Unlock()
+
+	return bc.blocks[height], nil
+}
+
 // 获取指定区块高度的 Header 返回
 func (bc *BlockChain) GetHeader(height uint32) (*Header, error) {
 	if height > bc.Height() {
@@ -89,6 +102,7 @@ func (bc *BlockChain) addBlockWithoutValidation(b *Block) error {
 	bc.lock.Lock()
 	defer bc.lock.Unlock()
 	bc.headers = append(bc.headers, b.Header)
+	bc.blocks = append(bc.blocks, b)
 
 	bc.logger.Log(
 		"msg", "new block",

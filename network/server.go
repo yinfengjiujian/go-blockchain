@@ -15,7 +15,10 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
-var defaultBlockTime = 5 * time.Second
+var (
+	defaultBlockTime = 5 * time.Second
+	prevaKey         = crypto.GeneratePrivateKey()
+)
 
 type ServerOpts struct {
 	SeedNodes     []string
@@ -87,13 +90,6 @@ func NewService(opt ServerOpts) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) removePeer(addr net.Addr) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.peerMap, addr)
-	s.Logger.Log("msg", "peer removed", "addr", addr)
-}
-
 func (s *Server) bootstrapNetwork() {
 	for _, addr := range s.SeedNodes {
 		fmt.Println("trying to connect to ", addr)
@@ -108,9 +104,6 @@ func (s *Server) bootstrapNetwork() {
 			s.peerCh <- &TCPPeer{
 				conn:     conn,
 				outgoing: true,
-				onDisconnect: func(addr net.Addr) {
-					s.removePeer(addr)
-				},
 			}
 
 		}(addr)
@@ -248,7 +241,6 @@ func (s *Server) ProcessGetBlocksMessage(from net.Addr, data *GetBlocksMessage) 
 
 func (s *Server) ProcessBlocksMessage(from net.Addr, data *BlocksMessage) error {
 	s.Logger.Log("msg", "received blocks message", "from", from)
-
 	for index, block := range data.Blocks {
 		if err := s.chain.AddBlock(block); err != nil {
 			fmt.Printf("adding  block error (%v) with %+v\n", index, err)
@@ -353,7 +345,6 @@ func (s *Server) BroadcastBlock(b *core.Block) error {
 }
 
 func (s *Server) BroadcastTx(tr *core.Transaction) error {
-	// fmt.Println("进行了广播发送：：：>>>>>>>")
 	buf := &bytes.Buffer{}
 	if err := tr.Encode(core.NewGobTxEncoder(buf)); err != nil {
 		return err
@@ -379,7 +370,6 @@ func (s *Server) Broadcast(payload []byte) error {
 
 		if err := peer.Send(payload); err != nil {
 			s.Logger.Log("msg", "broadcast error, removing peer", "peer", addr, "err", err)
-			s.removePeer(addr)
 		}
 	}
 	return nil
@@ -422,8 +412,7 @@ func genesisBlock() *core.Block {
 	}
 
 	b, _ := core.NewBlock(header, nil)
-	privaKey := crypto.GeneratePrivateKey()
-	if err := b.Sign(privaKey); err != nil {
+	if err := b.Sign(prevaKey); err != nil {
 		panic(err)
 	}
 	return b
@@ -433,6 +422,13 @@ func genesisBlock() *core.Block {
 // block height in the network.
 func (s *Server) requestBlocksLoop(peer net.Addr) error {
 	ticker := time.NewTicker(3 * time.Second)
+
+	s.mu.RLock()
+	peers := make(map[net.Addr]*TCPPeer, len(s.peerMap))
+	for addr, peer := range s.peerMap {
+		peers[addr] = peer
+	}
+	s.mu.RUnlock()
 
 	for {
 		ourHeight := s.chain.Height()
@@ -450,11 +446,8 @@ func (s *Server) requestBlocksLoop(peer net.Addr) error {
 			return err
 		}
 
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-
 		msg := NewMessage(MessageTypeGetBlocks, buf.Bytes())
-		peer, ok := s.peerMap[peer]
+		peer, ok := peers[peer]
 		if !ok {
 			return fmt.Errorf("peer %s not known", peer.conn.RemoteAddr())
 		}

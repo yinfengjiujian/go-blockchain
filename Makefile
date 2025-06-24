@@ -4,7 +4,7 @@ build:
 	go build -o ./bin/duanBlock
 
 run: build
-	./bin/blockChain
+	./bin/duanBlock
 
 test:
 	go test ./... -v -cover

@@ -9,10 +9,9 @@ import (
 )
 
 type TCPPeer struct {
-	conn         net.Conn
-	outgoing     bool
-	mu           sync.Mutex
-	onDisconnect func(net.Addr)
+	conn     net.Conn
+	outgoing bool
+	mu       sync.Mutex
 }
 
 func (p *TCPPeer) Send(data []byte) error {
@@ -20,9 +19,6 @@ func (p *TCPPeer) Send(data []byte) error {
 	defer p.mu.Unlock()
 
 	_, err := p.conn.Write(data)
-	if err != nil && p.onDisconnect != nil {
-		p.onDisconnect(p.conn.RemoteAddr())
-	}
 	return err
 }
 
@@ -36,10 +32,6 @@ func (p *TCPPeer) readLoop(rpcCh chan RPC) {
 				fmt.Printf("peer %s closed connection\n", addr)
 			} else {
 				fmt.Printf("read error from %s: %v\n", addr, err)
-			}
-			p.conn.Close()
-			if p.onDisconnect != nil {
-				p.onDisconnect(addr)
 			}
 			return
 		}

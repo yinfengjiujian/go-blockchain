@@ -1,7 +1,7 @@
 # 可选增强版
 build:
 	mkdir -p bin
-	go build -o ./bin/blockChain
+	go build -o ./bin/duanBlock
 
 run: build
 	./bin/blockChain

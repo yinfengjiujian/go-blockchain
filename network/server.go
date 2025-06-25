@@ -241,6 +241,9 @@ func (s *Server) ProcessGetBlocksMessage(from net.Addr, data *GetBlocksMessage) 
 
 func (s *Server) ProcessBlocksMessage(from net.Addr, data *BlocksMessage) error {
 	s.Logger.Log("msg", "received blocks message", "from", from)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	for index, block := range data.Blocks {
 		if err := s.chain.AddBlock(block); err != nil {
 			fmt.Printf("adding  block error (%v) with %+v\n", index, err)
@@ -292,6 +295,9 @@ func (s *Server) ProcessorGetStatusMessage(from net.Addr, data *GetStatusMessage
 }
 
 func (s *Server) ProcessorBlock(block *core.Block) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if err := s.chain.AddBlock(block); err != nil {
 		return err
 	}
@@ -376,6 +382,9 @@ func (s *Server) Broadcast(payload []byte) error {
 }
 
 func (s *Server) createNewBlock() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	currentHeader, err := s.chain.GetHeader(s.chain.Height())
 	if err != nil {
 		return err

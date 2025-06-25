@@ -29,11 +29,17 @@ func main() {
 		privaKeyThree := crypto.GeneratePrivateKey()
 		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"})
 		go remoteThree.Start()
+
+		time.Sleep(5 * time.Second)
+		privaKeyFOOU := crypto.GeneratePrivateKey()
+		remoteFOOU := makeServer("LATE_FOOOU_NODE", &privaKeyFOOU, ":3004", []string{":3001"})
+		go remoteFOOU.Start()
+
 	}()
 
 	// time.Sleep(4 * time.Second)
 
-	// tcpClient(":3000")
+	tcpClient(":3000")
 
 	select {}
 

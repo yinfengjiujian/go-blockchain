@@ -54,7 +54,6 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 		}
 
 		// fmt.Printf("state => : %+v\n", vm.contractState.data)
-
 		// result := vm.stack.Pop()
 		// fmt.Printf("vm result => : %+v\n", result)
 

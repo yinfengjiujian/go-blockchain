@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/yinfengjiujian/blockChain/api"
 	"github.com/yinfengjiujian/blockChain/core"
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
@@ -21,6 +22,7 @@ var (
 )
 
 type ServerOpts struct {
+	APIListenAddr string
 	SeedNodes     []string
 	ID            string
 	Logger        log.Logger
@@ -56,12 +58,22 @@ func NewService(opt ServerOpts) (*Server, error) {
 
 	if opt.Logger == nil {
 		opt.Logger = log.NewLogfmtLogger(os.Stderr)
+		opt.Logger = log.With(opt.Logger, "addr", opt.ID)
 	}
-	opt.Logger = log.With(opt.Logger, "addr", opt.ID)
 
 	chain, err := core.NewBlockChain(opt.Logger, genesisBlock())
 	if err != nil {
 		return nil, err
+	}
+
+	if len(opt.APIListenAddr) > 0 {
+		cfg := &api.ServerConfig{
+			Logger:     opt.Logger,
+			ListenAddr: opt.APIListenAddr,
+		}
+		serverApi := api.NewServerAPI(*cfg)
+		go serverApi.StartAPI()
+		opt.Logger.Log("msg", "JSON API Server running", "port:", opt.APIListenAddr)
 	}
 
 	peerCh := make(chan *TCPPeer)

@@ -1,56 +1,49 @@
 package main
 
 import (
-	"bytes"
 	"log"
-	"net"
 	"time"
 
-	"github.com/yinfengjiujian/blockChain/core"
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/network"
 )
 
 func main() {
 	privaKey := crypto.GeneratePrivateKey()
-	localNde := makeServer("LOCAL_XXXX_NODE", &privaKey, ":3000", []string{":3001"})
+	localNde := makeServer("LOCAL_XXXX_NODE", &privaKey, ":3000", []string{":3001"}, ":9991")
 	go localNde.Start()
 
 	privaKeyOne := crypto.GeneratePrivateKey()
-	remoteOne := makeServer("REMOTE_ONE_NODE", &privaKeyOne, ":3001", []string{":3002"})
+	remoteOne := makeServer("REMOTE_ONE_NODE", &privaKeyOne, ":3001", []string{":3002"}, ":9992")
 	go remoteOne.Start()
 
 	privaKeyTwo := crypto.GeneratePrivateKey()
-	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil)
+	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil, ":9993")
 	go remoteTwo.Start()
 
 	go func() {
 		time.Sleep(20 * time.Second)
 		privaKeyThree := crypto.GeneratePrivateKey()
-		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"})
+		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"}, ":9994")
 		go remoteThree.Start()
-
-		time.Sleep(5 * time.Second)
-		privaKeyFOOU := crypto.GeneratePrivateKey()
-		remoteFOOU := makeServer("LATE_FOOOU_NODE", &privaKeyFOOU, ":3004", []string{":3001"})
-		go remoteFOOU.Start()
 
 	}()
 
 	// time.Sleep(4 * time.Second)
 
-	tcpClient(":3000")
+	// tcpClient(":3000")
 
 	select {}
 
 }
 
-func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []string) *network.Server {
+func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []string, apiListenAddr string) *network.Server {
 	opt := network.ServerOpts{
-		ID:         id,
-		PrivateKey: pk,
-		ListenAddr: addr,
-		SeedNodes:  seedNodes,
+		APIListenAddr: apiListenAddr,
+		ID:            id,
+		PrivateKey:    pk,
+		ListenAddr:    addr,
+		SeedNodes:     seedNodes,
 	}
 
 	service, err := network.NewService(opt)
@@ -60,32 +53,32 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 	return service
 }
 
-func tcpClient(addr string) {
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		panic(err)
-	}
+// func tcpClient(addr string) {
+// 	conn, err := net.Dial("tcp", addr)
+// 	if err != nil {
+// 		panic(err)
+// 	}
 
-	// 创建一个私钥
-	privaKey := crypto.GeneratePrivateKey()
-	// 随意生成字节的数据data
-	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
-	contract := contract()
-	// 创建一个事务
-	tx := core.NewTransaction(contract)
-	// 利用私钥对事务进行签名
-	tx.Sign(privaKey)
-	// 再把事务进行编码
-	buf := &bytes.Buffer{}
-	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
-		panic(err)
-	}
-	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
-	_, err = conn.Write(msg.Bytes())
-	if err != nil {
-		panic(err)
-	}
-}
+// 	// 创建一个私钥
+// 	privaKey := crypto.GeneratePrivateKey()
+// 	// 随意生成字节的数据data
+// 	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
+// 	contract := contract()
+// 	// 创建一个事务
+// 	tx := core.NewTransaction(contract)
+// 	// 利用私钥对事务进行签名
+// 	tx.Sign(privaKey)
+// 	// 再把事务进行编码
+// 	buf := &bytes.Buffer{}
+// 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
+// 		panic(err)
+// 	}
+// 	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
+// 	_, err = conn.Write(msg.Bytes())
+// 	if err != nil {
+// 		panic(err)
+// 	}
+// }
 
 // initRemoteServers(transports)
 // localNode := transports[0]
@@ -145,9 +138,9 @@ func tcpClient(addr string) {
 // 	return tr.SendMessage(to, msg.Bytes())
 // }
 
-func contract() []byte {
-	data := []byte{0x02, 0x0a, 0x03, 0x0a, 0x0b, 0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0x0f}
-	pushFOO := []byte{0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0xae}
-	data = append(data, pushFOO...)
-	return data
-}
+// func contract() []byte {
+// 	data := []byte{0x02, 0x0a, 0x03, 0x0a, 0x0b, 0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0x0f}
+// 	pushFOO := []byte{0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0xae}
+// 	data = append(data, pushFOO...)
+// 	return data
+// }

@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/go-kit/log"
+	"github.com/yinfengjiujian/blockChain/types"
 )
 
 type BlockChain struct {
@@ -13,6 +14,8 @@ type BlockChain struct {
 	blocks        []*Block
 	store         Storage
 	validator     Validator
+	blockStore    map[types.Hash]*Block
+	txStore       map[types.Hash]*Transaction
 	lock          sync.RWMutex
 	contractState *State // TODO make this an interface
 }
@@ -23,6 +26,8 @@ func NewBlockChain(logger log.Logger, genesis *Block) (*BlockChain, error) {
 		store:         NewMemoryStore(),
 		logger:        logger,
 		contractState: NewState(),
+		blockStore:    make(map[types.Hash]*Block),
+		txStore:       make(map[types.Hash]*Transaction),
 	}
 	bc.validator = NewBlockValidator(bc)
 
@@ -62,14 +67,35 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 	return bc.addBlockWithoutValidation(b)
 }
 
+func (bc *BlockChain) GetBlockByHash(hash types.Hash) (*Block, error) {
+	bc.lock.RLock()
+	defer bc.lock.RUnlock()
+
+	block, ok := bc.blockStore[hash]
+	if !ok {
+		return nil, fmt.Errorf("block with hash (%s) not found", hash)
+	}
+	return block, nil
+}
+
+func (bc *BlockChain) GetTxByHash(hash types.Hash) (*Transaction, error) {
+	bc.lock.RLock()
+	defer bc.lock.RUnlock()
+	tx, ok := bc.txStore[hash]
+	if !ok {
+		return nil, fmt.Errorf("transaction with hash (%s) not found", hash)
+	}
+	return tx, nil
+}
+
 // 获取指定区块高度的 block 返回
 func (bc *BlockChain) GetBlock(height uint32) (*Block, error) {
 	if height > bc.Height() {
 		return nil, fmt.Errorf("given height (%d) too high", height)
 	}
 
-	bc.lock.Lock()
-	defer bc.lock.Unlock()
+	bc.lock.RLock()
+	defer bc.lock.RUnlock()
 
 	return bc.blocks[height], nil
 }
@@ -80,8 +106,8 @@ func (bc *BlockChain) GetHeader(height uint32) (*Header, error) {
 		return nil, fmt.Errorf("given height (%d) too high", height)
 	}
 
-	bc.lock.Lock()
-	defer bc.lock.Unlock()
+	bc.lock.RLock()
+	defer bc.lock.RUnlock()
 
 	return bc.headers[height], nil
 }
@@ -102,6 +128,12 @@ func (bc *BlockChain) addBlockWithoutValidation(b *Block) error {
 	defer bc.lock.Unlock()
 	bc.headers = append(bc.headers, b.Header)
 	bc.blocks = append(bc.blocks, b)
+
+	bc.blockStore[b.HashBlock(BlockHasher{})] = b
+
+	for _, tx := range b.Transactions {
+		bc.txStore[tx.Hash(TxHasher{})] = tx
+	}
 
 	bc.logger.Log(
 		"msg", "new block",

@@ -71,7 +71,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 			Logger:     opt.Logger,
 			ListenAddr: opt.APIListenAddr,
 		}
-		serverApi := api.NewServerAPI(*cfg)
+		serverApi := api.NewServerAPI(*cfg, chain)
 		go serverApi.StartAPI()
 		opt.Logger.Log("msg", "JSON API Server running", "port:", opt.APIListenAddr)
 	}

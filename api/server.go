@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/gob"
 	"encoding/hex"
 	"net/http"
 	"strconv"
@@ -39,21 +40,38 @@ type ServerConfig struct {
 
 type ServiceAPI struct {
 	ServerConfig
-	bc *core.BlockChain
+	bc     *core.BlockChain
+	txChan chan *core.Transaction
 }
 
-func NewServerAPI(cfg ServerConfig, bc *core.BlockChain) *ServiceAPI {
+func NewServerAPI(cfg ServerConfig, bc *core.BlockChain, txChan chan *core.Transaction) *ServiceAPI {
 	return &ServiceAPI{
 		ServerConfig: cfg,
 		bc:           bc,
+		txChan:       txChan,
 	}
 }
 
 func (s *ServiceAPI) StartAPI() error {
 	e := echo.New()
+	// 查询区块
 	e.GET("/block/:hashorid", s.handleGetBlock)
+	// 查询事务
 	e.GET("/tx/:hash", s.handleGetTx)
+	// 通过RPC请求，发送事务提交到区块上
+	e.POST("/submit/tx", s.handleSubmitTx)
+
 	return e.Start(s.ListenAddr)
+}
+
+// 通过RPC请求，发送事务提交到区块上
+func (s *ServiceAPI) handleSubmitTx(context echo.Context) error {
+	tx := &core.Transaction{}
+	if err := gob.NewDecoder(context.Request().Body).Decode(tx); err != nil {
+		return context.JSON(http.StatusBadRequest, APIError{Error: err.Error()})
+	}
+	s.txChan <- tx
+	return nil
 }
 
 // 根据HASH获取对应的事务

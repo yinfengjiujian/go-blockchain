@@ -45,6 +45,7 @@ type Server struct {
 	isValidator  bool
 	rpcChannel   chan RPC
 	quitChannel  chan struct{}
+	txChan       chan *core.Transaction
 }
 
 func NewService(opt ServerOpts) (*Server, error) {
@@ -66,12 +67,16 @@ func NewService(opt ServerOpts) (*Server, error) {
 		return nil, err
 	}
 
+	// channel being used to communicate between this JSON RPC server
+	// and the node that will process this message
+	txChan := make(chan *core.Transaction, 1000)
+
 	if len(opt.APIListenAddr) > 0 {
 		cfg := &api.ServerConfig{
 			Logger:     opt.Logger,
 			ListenAddr: opt.APIListenAddr,
 		}
-		serverApi := api.NewServerAPI(*cfg, chain)
+		serverApi := api.NewServerAPI(*cfg, chain, txChan)
 		go serverApi.StartAPI()
 		opt.Logger.Log("msg", "JSON API Server running", "port:", opt.APIListenAddr)
 	}
@@ -88,6 +93,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 		isValidator:  opt.PrivateKey != nil,
 		rpcChannel:   make(chan RPC, 1024),
 		quitChannel:  make(chan struct{}, 1),
+		txChan:       txChan,
 	}
 
 	s.TCPTransport.peerCh = peerCh
@@ -150,7 +156,10 @@ needStop:
 
 			s.Logger.Log("msg", "peer added to the server", "outgoing", peer.outgoing,
 				"addr", peer.conn.RemoteAddr())
-
+		case tx := <-s.txChan:
+			if err := s.ProcessorTransaction(tx); err != nil {
+				s.Logger.Log("process Tx error", err)
+			}
 		case rpc := <-s.rpcChannel:
 			msg, err := s.RPCDecodeFunc(rpc)
 			if err != nil {

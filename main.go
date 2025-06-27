@@ -2,8 +2,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"log"
-	"net"
+	"net/http"
 	"time"
 
 	"github.com/yinfengjiujian/blockChain/core"
@@ -32,9 +33,11 @@ func main() {
 
 	}()
 
-	// time.Sleep(4 * time.Second)
+	time.Sleep(4 * time.Second)
 
-	txSender(":3000")
+	// txSender(":3000")
+
+	postTxSendBlock()
 
 	select {}
 
@@ -56,12 +59,7 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 	return service
 }
 
-func txSender(addr string) {
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		panic(err)
-	}
-
+func postTxSendBlock() {
 	// 创建一个私钥
 	privaKey := crypto.GeneratePrivateKey()
 	// 随意生成字节的数据data
@@ -76,12 +74,46 @@ func txSender(addr string) {
 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
 		panic(err)
 	}
-	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
-	_, err = conn.Write(msg.Bytes())
+
+	req, err := http.NewRequest("POST", "http://localhost:9991/submit/tx", buf)
 	if err != nil {
 		panic(err)
 	}
+	client := http.Client{}
+	response, err := client.Do(req)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Printf("http请求回参数： %+v\n", response)
 }
+
+// func txSender(addr string) {
+// 	conn, err := net.Dial("tcp", addr)
+// 	if err != nil {
+// 		panic(err)
+// 	}
+
+// 	// 创建一个私钥
+// 	privaKey := crypto.GeneratePrivateKey()
+// 	// 随意生成字节的数据data
+// 	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
+// 	contract := contract()
+// 	// 创建一个事务
+// 	tx := core.NewTransaction(contract)
+// 	// 利用私钥对事务进行签名
+// 	tx.Sign(privaKey)
+// 	// 再把事务进行编码
+// 	buf := &bytes.Buffer{}
+// 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
+// 		panic(err)
+// 	}
+// 	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
+// 	_, err = conn.Write(msg.Bytes())
+// 	if err != nil {
+// 		panic(err)
+// 	}
+// }
 
 // initRemoteServers(transports)
 // localNode := transports[0]

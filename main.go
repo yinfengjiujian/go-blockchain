@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -33,11 +32,15 @@ func main() {
 
 	}()
 
-	time.Sleep(4 * time.Second)
+	time.Sleep(1 * time.Second)
 
-	// txSender(":3000")
-
-	postTxSendBlock()
+	txSendTicker := time.NewTicker(1 * time.Second)
+	go func() {
+		for {
+			postTxSendBlock()
+			<-txSendTicker.C
+		}
+	}()
 
 	select {}
 
@@ -80,12 +83,11 @@ func postTxSendBlock() {
 		panic(err)
 	}
 	client := http.Client{}
-	response, err := client.Do(req)
+	_, err = client.Do(req)
 	if err != nil {
 		panic(err)
 	}
 
-	fmt.Printf("http请求回参数： %+v\n", response)
 }
 
 // func txSender(addr string) {

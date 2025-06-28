@@ -138,6 +138,7 @@ func (bc *BlockChain) addBlockWithoutValidation(b *Block) error {
 	bc.logger.Log(
 		"msg", "new block",
 		"hash", b.HashBlock(BlockHasher{}),
+		"time", b.Timestamp,
 		"height", b.Height,
 		"Transactions", len(b.Transactions),
 	)

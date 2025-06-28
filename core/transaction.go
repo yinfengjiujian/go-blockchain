@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math/rand"
 
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
@@ -9,6 +10,7 @@ import (
 
 type Transaction struct {
 	Data      []byte
+	Nonce     int64
 	Form      crypto.PublicKey
 	Signature *crypto.Signature
 	hash      types.Hash
@@ -17,7 +19,8 @@ type Transaction struct {
 
 func NewTransaction(data []byte) *Transaction {
 	return &Transaction{
-		Data: data,
+		Data:  data,
+		Nonce: rand.Int63n(100000000000000),
 	}
 }
 

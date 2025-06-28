@@ -2,11 +2,44 @@ package core
 
 import (
 	"bytes"
+	"encoding/gob"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/yinfengjiujian/blockChain/crypto"
 )
+
+func TestNFTTransaction(t *testing.T) {
+	collectionTx := CollectionTx{
+		Fee:      200,
+		MetaData: []byte("the beginning of a new collection"),
+	}
+	privateKey := crypto.GeneratePrivateKey()
+	tr := &Transaction{
+		Type:    TxTypeCollection,
+		TxInner: collectionTx,
+	}
+	tr.Sign(privateKey)
+
+	buf := new(bytes.Buffer)
+	assert.Nil(t, gob.NewEncoder(buf).Encode(tr))
+
+	txDecoded := &Transaction{}
+	assert.Nil(t, gob.NewDecoder(buf).Decode(txDecoded))
+
+	assert.Equal(t, tr, txDecoded)
+}
+
+func TestNativeTransferTransaction(t *testing.T) {
+	fromPrivKey := crypto.GeneratePrivateKey()
+	toPrivKey := crypto.GeneratePrivateKey()
+	tx := &Transaction{
+		To:    toPrivKey.PublicKey(),
+		Value: 666,
+	}
+
+	assert.Nil(t, tx.Sign(fromPrivKey))
+}
 
 func TestSignTransaction(t *testing.T) {
 	privateKey := crypto.GeneratePrivateKey()

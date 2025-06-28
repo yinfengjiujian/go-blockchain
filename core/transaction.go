@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/gob"
 	"fmt"
 	"math/rand"
 
@@ -8,8 +9,33 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
+type TxType byte
+
+const (
+	TxTypeCollection TxType = iota
+	TxTypeMint
+)
+
+type CollectionTx struct {
+	Fee      int64
+	MetaData []byte
+}
+
+type MintTx struct {
+	Fee             int64
+	NFT             types.Hash
+	Collection      types.Hash
+	MetaData        []byte
+	CollectionOwner crypto.PublicKey
+	Signature       crypto.Signature
+}
+
 type Transaction struct {
-	Data      []byte
+	Type      TxType
+	TxInner   any    // only used for native NFT logic
+	Data      []byte // any arbitrary data for the VM
+	To        crypto.PublicKey
+	Value     uint64
 	Nonce     int64
 	Form      crypto.PublicKey
 	Signature *crypto.Signature
@@ -69,4 +95,9 @@ func (tr *Transaction) Encode(enc Encoder[*Transaction]) error {
 
 func (tr *Transaction) Decode(dec Decoder[*Transaction]) error {
 	return dec.Decode(tr)
+}
+
+func init() {
+	gob.Register(CollectionTx{})
+	gob.Register(MintTx{})
 }

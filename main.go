@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"net/http"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"github.com/yinfengjiujian/blockChain/core"
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/network"
+	"github.com/yinfengjiujian/blockChain/types"
+	"github.com/yinfengjiujian/blockChain/util"
 )
 
 func main() {
@@ -17,33 +20,36 @@ func main() {
 	go localNde.Start()
 
 	privaKeyOne := crypto.GeneratePrivateKey()
-	remoteOne := makeServer("REMOTE_ONE_NODE", &privaKeyOne, ":3001", []string{":3002"}, ":9992")
+	remoteOne := makeServer("REMOTE_ONE_NODE", &privaKeyOne, ":3001", []string{":3002"}, "")
 	go remoteOne.Start()
 
 	privaKeyTwo := crypto.GeneratePrivateKey()
-	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil, ":9993")
+	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil, "")
 	go remoteTwo.Start()
 
 	go func() {
 		time.Sleep(20 * time.Second)
 		privaKeyThree := crypto.GeneratePrivateKey()
-		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"}, ":9994")
+		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"}, "")
 		go remoteThree.Start()
 
 	}()
 
 	time.Sleep(1 * time.Second)
 
+	collectionOwnerPrivKey := crypto.GeneratePrivateKey()
+	collectionHash := createCollectionTx(collectionOwnerPrivKey)
+
 	txSendTicker := time.NewTicker(1 * time.Second)
 	go func() {
-		for {
-			postTxSendBlock()
+		for i := 0; i < 20; i++ {
+			nftMinter(collectionOwnerPrivKey, collectionHash)
+
 			<-txSendTicker.C
 		}
 	}()
 
 	select {}
-
 }
 
 func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []string, apiListenAddr string) *network.Server {
@@ -62,17 +68,15 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 	return service
 }
 
-func postTxSendBlock() {
-	// 创建一个私钥
-	privaKey := crypto.GeneratePrivateKey()
-	// 随意生成字节的数据data
-	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
-	contract := contract()
-	// 创建一个事务
-	tx := core.NewTransaction(contract)
-	// 利用私钥对事务进行签名
-	tx.Sign(privaKey)
-	// 再把事务进行编码
+func createCollectionTx(privKey crypto.PrivateKey) types.Hash {
+	constraint := contract()
+	tx := core.NewTransaction(constraint)
+	tx.TxInner = core.CollectionTx{
+		Fee:      200,
+		MetaData: []byte("chicken and egg collection!"),
+	}
+	tx.Sign(privKey)
+
 	buf := &bytes.Buffer{}
 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
 		panic(err)
@@ -82,98 +86,56 @@ func postTxSendBlock() {
 	if err != nil {
 		panic(err)
 	}
+
 	client := http.Client{}
 	_, err = client.Do(req)
 	if err != nil {
 		panic(err)
 	}
 
+	return tx.Hash(core.TxHasher{})
 }
 
-// func txSender(addr string) {
-// 	conn, err := net.Dial("tcp", addr)
-// 	if err != nil {
-// 		panic(err)
-// 	}
+func nftMinter(privKey crypto.PrivateKey, collection types.Hash) {
+	metaData := map[string]any{
+		"power":  8,
+		"health": 100,
+		"color":  "green",
+		"rare":   "yes",
+	}
 
-// 	// 创建一个私钥
-// 	privaKey := crypto.GeneratePrivateKey()
-// 	// 随意生成字节的数据data
-// 	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
-// 	contract := contract()
-// 	// 创建一个事务
-// 	tx := core.NewTransaction(contract)
-// 	// 利用私钥对事务进行签名
-// 	tx.Sign(privaKey)
-// 	// 再把事务进行编码
-// 	buf := &bytes.Buffer{}
-// 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
-// 		panic(err)
-// 	}
-// 	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
-// 	_, err = conn.Write(msg.Bytes())
-// 	if err != nil {
-// 		panic(err)
-// 	}
-// }
+	metaBuf := new(bytes.Buffer)
+	if err := json.NewEncoder(metaBuf).Encode(metaData); err != nil {
+		panic(err)
+	}
 
-// initRemoteServers(transports)
-// localNode := transports[0]
-// remoteNodeA := transports[1]
-// remoteNodeC := transports[3]
+	constraint := contract()
+	tx := core.NewTransaction(constraint)
+	tx.TxInner = core.MintTx{
+		Fee:             200,
+		NFT:             util.RandomHash(),
+		MetaData:        metaBuf.Bytes(),
+		Collection:      collection,
+		CollectionOwner: privKey.PublicKey(),
+	}
+	tx.Sign(privKey)
 
-// go func() {
-// 	for {
-// 		if err := sendTransaction(remoteNodeA, localNode.Addr()); err != nil {
-// 			logrus.Error(err)
-// 		}
-// 		time.Sleep(2 * time.Second)
-// 	}
-// }()
+	buf := &bytes.Buffer{}
+	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
+		panic(err)
+	}
 
-// go func() {
-// 	time.Sleep(10 * time.Second)
-// 	remote_late := network.NewLocalTransport("late_remote")
-// 	remoteNodeC.Connect(remote_late)
-// 	lateServer := makeServer(string(remote_late.Addr()), remote_late, nil)
-// 	go lateServer.Start()
-// }()
+	req, err := http.NewRequest("POST", "http://localhost:9991/submit/tx", buf)
+	if err != nil {
+		panic(err)
+	}
 
-// privaKey := crypto.GeneratePrivateKey()
-// localServer := makeServer("LOCAL", transports[0], &privaKey)
-// localServer.Start()
-
-// func sendGetStatusMessage(tr network.Transport, to network.NetAddr) error {
-// 	var (
-// 		getStatusMsg = new(network.GetStatusMessage)
-// 		buf          = new(bytes.Buffer)
-// 	)
-// 	if err := gob.NewEncoder(buf).Encode(getStatusMsg); err != nil {
-// 		return err
-// 	}
-// 	msg := network.NewMessage(network.MessageTypeGetStatus, buf.Bytes())
-// 	return tr.SendMessage(to, msg.Bytes())
-// }
-
-// func sendTransaction(tr network.Transport, to network.NetAddr) error {
-// 	// 创建一个私钥
-// 	privaKey := crypto.GeneratePrivateKey()
-// 	// 随意生成字节的数据data
-// 	// data := []byte(strconv.FormatInt(int64(rand.Intn(1000000000)), 10))
-// 	contract := contract()
-// 	// 创建一个事务
-// 	tx := core.NewTransaction(contract)
-// 	// 利用私钥对事务进行签名
-// 	tx.Sign(privaKey)
-// 	// 再把事务进行编码
-// 	buf := &bytes.Buffer{}
-// 	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
-// 		return err
-// 	}
-// 	msg := network.NewMessage(network.MessageTypeTx, buf.Bytes())
-
-// 	return tr.SendMessage(to, msg.Bytes())
-// }
+	client := http.Client{}
+	_, err = client.Do(req)
+	if err != nil {
+		panic(err)
+	}
+}
 
 func contract() []byte {
 	data := []byte{0x02, 0x0a, 0x03, 0x0a, 0x0b, 0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0x0f}

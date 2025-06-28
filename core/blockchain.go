@@ -9,25 +9,30 @@ import (
 )
 
 type BlockChain struct {
-	logger        log.Logger
-	headers       []*Header
-	blocks        []*Block
-	store         Storage
-	validator     Validator
-	blockStore    map[types.Hash]*Block
-	txStore       map[types.Hash]*Transaction
-	lock          sync.RWMutex
-	contractState *State // TODO make this an interface
+	logger          log.Logger
+	headers         []*Header
+	blocks          []*Block
+	store           Storage
+	validator       Validator
+	blockStore      map[types.Hash]*Block
+	txStore         map[types.Hash]*Transaction
+	collectionState map[types.Hash]*CollectionTx
+	mintState       map[types.Hash]*MintTx
+	lock            sync.RWMutex
+	stateLock       sync.RWMutex
+	contractState   *State // TODO make this an interface
 }
 
 func NewBlockChain(logger log.Logger, genesis *Block) (*BlockChain, error) {
 	bc := &BlockChain{
-		headers:       []*Header{},
-		store:         NewMemoryStore(),
-		logger:        logger,
-		contractState: NewState(),
-		blockStore:    make(map[types.Hash]*Block),
-		txStore:       make(map[types.Hash]*Transaction),
+		headers:         []*Header{},
+		store:           NewMemoryStore(),
+		logger:          logger,
+		contractState:   NewState(),
+		blockStore:      make(map[types.Hash]*Block),
+		txStore:         make(map[types.Hash]*Transaction),
+		collectionState: make(map[types.Hash]*CollectionTx),
+		mintState:       make(map[types.Hash]*MintTx),
 	}
 	bc.validator = NewBlockValidator(bc)
 
@@ -46,6 +51,9 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 		return err
 	}
 
+	bc.stateLock.Lock()
+	defer bc.stateLock.Unlock()
+
 	// run vm code
 	for _, tr := range b.Transactions {
 		bc.logger.Log(
@@ -53,14 +61,28 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 			"len", len(tr.Data),
 			"hash", tr.Hash(&TxHasher{}),
 		)
-		vm := NewVm(tr.Data, bc.contractState)
-		if err := vm.Run(); err != nil {
-			return err
+		if len(tr.Data) > 0 {
+			vm := NewVm(tr.Data, bc.contractState)
+			if err := vm.Run(); err != nil {
+				return err
+			}
 		}
 
-		// fmt.Printf("state => : %+v\n", vm.contractState.data)
-		// result := vm.stack.Pop()
-		// fmt.Printf("vm result => : %+v\n", result)
+		hash := tr.Hash(TxHasher{})
+		switch t := tr.TxInner.(type) {
+		case CollectionTx:
+			bc.collectionState[hash] = &t
+			bc.logger.Log("msg", "created new NFT collection", "blockHash:", hash)
+		case MintTx:
+			_, ok := bc.collectionState[t.Collection]
+			if !ok {
+				return fmt.Errorf("collection (%s) does not exist on the blockchain", t.Collection)
+			}
+			bc.mintState[hash] = &t
+			bc.logger.Log("msg", "created new NFT mint", "NFT", t.NFT, "collection", t.Collection)
+		default:
+			fmt.Printf("unsupported tx type (%v)\n", t)
+		}
 
 	}
 

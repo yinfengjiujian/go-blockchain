@@ -50,42 +50,6 @@ func (bc *BlockChain) AddBlock(b *Block) error {
 	if err := bc.validator.ValidateBlock(b); err != nil {
 		return err
 	}
-
-	bc.stateLock.Lock()
-	defer bc.stateLock.Unlock()
-
-	// run vm code
-	for _, tr := range b.Transactions {
-		bc.logger.Log(
-			"msg", "executing code",
-			"len", len(tr.Data),
-			"hash", tr.Hash(&TxHasher{}),
-		)
-		if len(tr.Data) > 0 {
-			vm := NewVm(tr.Data, bc.contractState)
-			if err := vm.Run(); err != nil {
-				return err
-			}
-		}
-
-		hash := tr.Hash(TxHasher{})
-		switch t := tr.TxInner.(type) {
-		case CollectionTx:
-			bc.collectionState[hash] = &t
-			bc.logger.Log("msg", "created new NFT collection", "blockHash:", hash)
-		case MintTx:
-			_, ok := bc.collectionState[t.Collection]
-			if !ok {
-				return fmt.Errorf("collection (%s) does not exist on the blockchain", t.Collection)
-			}
-			bc.mintState[hash] = &t
-			bc.logger.Log("msg", "created new NFT mint", "NFT", t.NFT, "collection", t.Collection)
-		default:
-			fmt.Printf("unsupported tx type (%v)\n", t)
-		}
-
-	}
-
 	return bc.addBlockWithoutValidation(b)
 }
 
@@ -145,7 +109,72 @@ func (bc *BlockChain) Height() uint32 {
 	return uint32(len(bc.headers) - 1)
 }
 
+// 对事务当中的其中一个功能处理，NFT  action
+func (bc *BlockChain) handleNativeNFT(tx *Transaction) error {
+	hash := tx.Hash(TxHasher{})
+
+	switch t := tx.TxInner.(type) {
+	case CollectionTx:
+		bc.collectionState[hash] = &t
+		bc.logger.Log("msg", "created new NFT collection", "hash", hash)
+	case MintTx:
+		_, ok := bc.collectionState[t.Collection]
+		if !ok {
+			return fmt.Errorf("collection (%s) does not exist on the blockchain", t.Collection)
+		}
+		bc.mintState[hash] = &t
+
+		bc.logger.Log("msg", "created new NFT mint", "NFT", t.NFT, "collection", t.Collection)
+	default:
+		return fmt.Errorf("unsupported tx type %v", t)
+	}
+
+	return nil
+}
+
+// 对每个区块里的事务集合，进行处理，这里是单个事务
+func (bc *BlockChain) handleTransaction(tx *Transaction) error {
+	// If we have data inside execute that data on the VM.
+	if len(tx.Data) > 0 {
+		bc.logger.Log("msg", "executing code", "len", len(tx.Data), "hash", tx.Hash(&TxHasher{}))
+		vm := NewVm(tx.Data, bc.contractState)
+		if err := vm.Run(); err != nil {
+			return err
+		}
+	}
+
+	// If the txInner of the transaction is not nil we need to handle
+	// the native NFT implemtation.
+	if tx.TxInner != nil {
+		if err := bc.handleNativeNFT(tx); err != nil {
+			return err
+		}
+	}
+
+	// Handle the native transaction here
+	// if tx.Value > 0 {
+	// 	if err := bc.handleNativeTransfer(tx); err != nil {
+	// 		return err
+	// 	}
+	// }
+	return nil
+}
+
 func (bc *BlockChain) addBlockWithoutValidation(b *Block) error {
+
+	bc.stateLock.Lock()
+	defer bc.stateLock.Unlock()
+
+	for i := 0; i < len(b.Transactions); i++ {
+		if err := bc.handleTransaction(b.Transactions[i]); err != nil {
+			bc.logger.Log("error", err.Error())
+
+			// b.Transactions[i] = b.Transactions[len(b.Transactions)-1]
+			// b.Transactions = b.Transactions[:len(b.Transactions)-1]
+			continue
+		}
+	}
+
 	bc.lock.Lock()
 	defer bc.lock.Unlock()
 	bc.headers = append(bc.headers, b.Header)

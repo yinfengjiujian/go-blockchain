@@ -37,6 +37,10 @@ func main() {
 
 	time.Sleep(1 * time.Second)
 
+	// if err := sendTransaction(privaKey); err != nil {
+	// 	panic(err)
+	// }
+
 	collectionOwnerPrivKey := crypto.GeneratePrivateKey()
 	collectionHash := createCollectionTx(collectionOwnerPrivKey)
 
@@ -66,6 +70,33 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 		log.Fatal(err)
 	}
 	return service
+}
+
+func sendTransaction(privKey crypto.PrivateKey) error {
+	toPrivKey := crypto.GeneratePrivateKey()
+
+	tx := core.NewTransaction(nil)
+	tx.To = toPrivKey.PublicKey()
+	tx.Value = 666
+
+	if err := tx.Sign(privKey); err != nil {
+		return err
+	}
+
+	buf := &bytes.Buffer{}
+	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
+		panic(err)
+	}
+
+	req, err := http.NewRequest("POST", "http://localhost:9991/submit/tx", buf)
+	if err != nil {
+		panic(err)
+	}
+
+	client := http.Client{}
+	_, err = client.Do(req)
+
+	return err
 }
 
 func createCollectionTx(privKey crypto.PrivateKey) types.Hash {

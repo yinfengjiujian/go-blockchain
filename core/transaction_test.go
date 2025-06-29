@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/yinfengjiujian/blockChain/crypto"
+	"github.com/yinfengjiujian/blockChain/types"
 )
 
 func TestNFTTransaction(t *testing.T) {
@@ -20,6 +21,7 @@ func TestNFTTransaction(t *testing.T) {
 		TxInner: collectionTx,
 	}
 	tr.Sign(privateKey)
+	tr.hash = types.Hash{}
 
 	buf := new(bytes.Buffer)
 	assert.Nil(t, gob.NewEncoder(buf).Encode(tr))
@@ -64,6 +66,7 @@ func TestTxEncodeDecode(t *testing.T) {
 	buf := &bytes.Buffer{}
 	// 给事务编码
 	assert.Nil(t, tx.Encode(NewGobTxEncoder(buf)))
+	tx.hash = types.Hash{}
 
 	// 给事务解码
 	txDecode := new(Transaction)

@@ -58,7 +58,8 @@ func (tr *Transaction) Hash(hasher Hasher[*Transaction]) types.Hash {
 }
 
 func (tr *Transaction) Sign(privateKey crypto.PrivateKey) error {
-	sig, err := privateKey.Sign(tr.Data)
+	hash := tr.Hash(TxHasher{})
+	sig, err := privateKey.Sign(hash.ToSlice())
 	if err != nil {
 		return err
 	}
@@ -74,7 +75,8 @@ func (tr *Transaction) Verify() error {
 		return fmt.Errorf("transaction has not signature")
 	}
 
-	if !tr.Signature.Verify(tr.Form, tr.Data) {
+	hash := tr.Hash(TxHasher{})
+	if !tr.Signature.Verify(tr.Form, hash.ToSlice()) {
 		return fmt.Errorf("invalid transaction signature")
 	}
 

@@ -33,14 +33,14 @@ func (s *AccountState) CreateAccount(address types.Address) *Account {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	acc := &Account{Address: address}
+	acc := &Account{Address: address, Balance: 0}
 	s.accounts[address] = acc
 	return acc
 }
 
 func (s *AccountState) GetAccount(address types.Address) (*Account, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	return s.getAccountWithoutLock(address)
 }
@@ -48,7 +48,9 @@ func (s *AccountState) GetAccount(address types.Address) (*Account, error) {
 func (s *AccountState) getAccountWithoutLock(address types.Address) (*Account, error) {
 	account, ok := s.accounts[address]
 	if !ok {
-		return nil, ErrAccountNotFound
+		acc := &Account{Address: address, Balance: 0}
+		s.accounts[address] = acc
+		return acc, nil
 	}
 
 	return account, nil

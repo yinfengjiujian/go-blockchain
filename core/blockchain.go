@@ -155,7 +155,7 @@ func (bc *BlockChain) handleNativeTransfer(tx *Transaction) error {
 		return toErr
 	}
 
-	bc.logger.Log("msg", "before transfe successful =>>>>>>>>",
+	bc.logger.Log("msg", "before transfe prepare===>>>>>>>>",
 		"from", tx.Form.Address(),
 		"from-balance", fromAcc.Balance,
 		"to", tx.To.Address(),

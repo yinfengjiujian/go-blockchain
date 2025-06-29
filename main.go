@@ -17,33 +17,46 @@ import (
 func main() {
 	privaKey := crypto.GeneratePrivateKey()
 	localNde := makeServer("LOCAL_XXXX_NODE", &privaKey, ":3000", []string{":3001"}, ":9991")
+	// 创建账户，并且赋值一定的金额
+	fromAcc, _ := localNde.Chain.AccountState.GetAccount(privaKey.PublicKey().Address())
+	fromAcc.Balance = uint64(2000)
 	go localNde.Start()
 
 	privaKeyOne := crypto.GeneratePrivateKey()
 	remoteOne := makeServer("REMOTE_ONE_NODE", &privaKeyOne, ":3001", []string{":3002"}, "")
+	// 创建账户，并且赋值一定的金额
+	remote_A_Acc, _ := remoteOne.Chain.AccountState.GetAccount(privaKey.PublicKey().Address())
+	remote_A_Acc.Balance = uint64(2000)
 	go remoteOne.Start()
 
 	privaKeyTwo := crypto.GeneratePrivateKey()
 	remoteTwo := makeServer("REMOTE_TWO_NODE", &privaKeyTwo, ":3002", nil, "")
+	// 创建账户，并且赋值一定的金额
+	remote_B_Acc, _ := remoteTwo.Chain.AccountState.GetAccount(privaKey.PublicKey().Address())
+	remote_B_Acc.Balance = uint64(2000)
 	go remoteTwo.Start()
 
 	go func() {
 		time.Sleep(20 * time.Second)
 		privaKeyThree := crypto.GeneratePrivateKey()
 		remoteThree := makeServer("LATE_THREE_NODE", &privaKeyThree, ":3003", []string{":3001"}, "")
+		// 创建账户，并且赋值一定的金额
+		remote_C_Acc, _ := remoteThree.Chain.AccountState.GetAccount(privaKey.PublicKey().Address())
+		remote_C_Acc.Balance = uint64(2000)
 		go remoteThree.Start()
 
 	}()
 
 	time.Sleep(1 * time.Second)
 
-	if err := sendTransferTransaction(privaKey, localNde); err != nil {
+	// 发送链上转账金额 事务交易
+	if err := sendTransferTransaction(privaKey); err != nil {
 		panic(err)
 	}
 
+	// 模拟链上创建NFT交易事务
 	collectionOwnerPrivKey := crypto.GeneratePrivateKey()
 	collectionHash := createCollectionTx(collectionOwnerPrivKey)
-
 	txSendTicker := time.NewTicker(1 * time.Second)
 	go func() {
 		for i := 0; i < 20; i++ {
@@ -72,18 +85,11 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 	return service
 }
 
-func sendTransferTransaction(privKey crypto.PrivateKey, server *network.Server) error {
+func sendTransferTransaction(privKey crypto.PrivateKey) error {
 	toPrivKey := crypto.GeneratePrivateKey()
 	tx := core.NewTransaction(nil)
 	tx.To = toPrivKey.PublicKey()
 	tx.Value = 200
-
-	// 创建账户，并且赋值一定的金额
-	fromAcc := server.Chain.AccountState.CreateAccount(privKey.PublicKey().Address())
-	fromAcc.Balance = uint64(2000)
-
-	toAcc := server.Chain.AccountState.CreateAccount(tx.To.Address())
-	toAcc.Balance = uint64(0)
 
 	if err := tx.Sign(privKey); err != nil {
 		return err

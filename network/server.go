@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	defaultBlockTime = 5 * time.Second
+	defaultBlockTime = 2 * time.Second
 	prevaKey         = crypto.GeneratePrivateKey()
 )
 
@@ -41,7 +41,7 @@ type Server struct {
 	peerCh       chan *TCPPeer
 	TCPTransport *TCPTransport
 	memTxpool    *TxPool
-	chain        *core.BlockChain
+	Chain        *core.BlockChain
 	isValidator  bool
 	rpcChannel   chan RPC
 	quitChannel  chan struct{}
@@ -88,7 +88,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 		TCPTransport: tr,
 		peerMap:      make(map[net.Addr]*TCPPeer),
 		peerCh:       peerCh,
-		chain:        chain,
+		Chain:        chain,
 		memTxpool:    NewTxPool(1000),
 		isValidator:  opt.PrivateKey != nil,
 		rpcChannel:   make(chan RPC, 1024),
@@ -228,11 +228,11 @@ func (s *Server) ProcessGetBlocksMessage(from net.Addr, data *GetBlocksMessage) 
 
 	var (
 		blocks    = []*core.Block{}
-		ourHeight = s.chain.Height()
+		ourHeight = s.Chain.Height()
 	)
 	if data.To == 0 {
 		for i := data.Form; i <= ourHeight; i++ {
-			block, err := s.chain.GetBlock(i)
+			block, err := s.Chain.GetBlock(i)
 			if err != nil {
 				return err
 			}
@@ -266,7 +266,7 @@ func (s *Server) ProcessBlocksMessage(from net.Addr, data *BlocksMessage) error 
 	defer s.mu.Unlock()
 
 	for index, block := range data.Blocks {
-		if err := s.chain.AddBlock(block); err != nil {
+		if err := s.Chain.AddBlock(block); err != nil {
 			fmt.Printf("adding  block error (%v) with %+v\n", index, err)
 			continue
 		}
@@ -278,10 +278,10 @@ func (s *Server) ProcessBlocksMessage(from net.Addr, data *BlocksMessage) error 
 func (s *Server) ProcessStatusMessage(from net.Addr, data *StatusMessage) error {
 	s.Logger.Log("msg", "received status message", "from", from)
 
-	if data.CurrentHeight <= s.chain.Height() {
+	if data.CurrentHeight <= s.Chain.Height() {
 		// 接到的消息对应的块高度比我这个节点还要低，那么不需要操作了
 		s.Logger.Log("msg", "cannot sync blockHeight to low",
-			"my-height", s.chain.Height(),
+			"my-height", s.Chain.Height(),
 			"remote-height", data.CurrentHeight,
 			"addr", from)
 		return nil
@@ -296,7 +296,7 @@ func (s *Server) ProcessStatusMessage(from net.Addr, data *StatusMessage) error 
 func (s *Server) ProcessorGetStatusMessage(from net.Addr, data *GetStatusMessage) error {
 	s.Logger.Log("msg", "received getStatus message", "from", from)
 	statusMessage := &StatusMessage{
-		CurrentHeight: s.chain.Height(),
+		CurrentHeight: s.Chain.Height(),
 		ID:            s.ID,
 	}
 	buf := new(bytes.Buffer)
@@ -319,7 +319,7 @@ func (s *Server) ProcessorBlock(block *core.Block) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.chain.AddBlock(block); err != nil {
+	if err := s.Chain.AddBlock(block); err != nil {
 		return err
 	}
 	go s.BroadcastBlock(block)
@@ -406,7 +406,7 @@ func (s *Server) createNewBlock() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	currentHeader, err := s.chain.GetHeader(s.chain.Height())
+	currentHeader, err := s.Chain.GetHeader(s.Chain.Height())
 	if err != nil {
 		return err
 	}
@@ -422,7 +422,7 @@ func (s *Server) createNewBlock() error {
 		return err
 	}
 
-	if err := s.chain.AddBlock(block); err != nil {
+	if err := s.Chain.AddBlock(block); err != nil {
 		return err
 	}
 
@@ -461,7 +461,7 @@ func (s *Server) requestBlocksLoop(peer net.Addr) error {
 	s.mu.RUnlock()
 
 	for {
-		ourHeight := s.chain.Height()
+		ourHeight := s.Chain.Height()
 
 		s.Logger.Log("msg", "requesting new blocks", "requesting-height", ourHeight+1)
 

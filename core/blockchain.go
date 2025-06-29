@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/go-kit/log"
+	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
@@ -16,6 +17,7 @@ type BlockChain struct {
 	validator       Validator
 	blockStore      map[types.Hash]*Block
 	txStore         map[types.Hash]*Transaction
+	AccountState    *AccountState
 	collectionState map[types.Hash]*CollectionTx
 	mintState       map[types.Hash]*MintTx
 	lock            sync.RWMutex
@@ -24,6 +26,13 @@ type BlockChain struct {
 }
 
 func NewBlockChain(logger log.Logger, genesis *Block) (*BlockChain, error) {
+
+	// TODO: read this from disk later on
+	accountState := NewAccountState()
+	coinbase := crypto.PublicKey{}
+	logger.Log("createBlockChain", "->>>>>>>>>"+coinbase.Address().String())
+	accountState.CreateAccount(coinbase.Address())
+
 	bc := &BlockChain{
 		headers:         []*Header{},
 		store:           NewMemoryStore(),
@@ -31,6 +40,7 @@ func NewBlockChain(logger log.Logger, genesis *Block) (*BlockChain, error) {
 		contractState:   NewState(),
 		blockStore:      make(map[types.Hash]*Block),
 		txStore:         make(map[types.Hash]*Transaction),
+		AccountState:    accountState,
 		collectionState: make(map[types.Hash]*CollectionTx),
 		mintState:       make(map[types.Hash]*MintTx),
 	}
@@ -132,6 +142,42 @@ func (bc *BlockChain) handleNativeNFT(tx *Transaction) error {
 	return nil
 }
 
+// 处理链上账户直接 转账逻辑  transfer
+func (bc *BlockChain) handleNativeTransfer(tx *Transaction) error {
+	fromAcc, fromErr := bc.AccountState.GetAccount(tx.Form.Address())
+	if fromErr != nil {
+		bc.logger.Log("err", fromErr)
+		return fromErr
+	}
+	toAcc, toErr := bc.AccountState.GetAccount(tx.To.Address())
+	if toErr != nil {
+		bc.logger.Log("err", toErr)
+		return toErr
+	}
+
+	bc.logger.Log("msg", "before transfe successful =>>>>>>>>",
+		"from", tx.Form.Address(),
+		"from-balance", fromAcc.Balance,
+		"to", tx.To.Address(),
+		"to-balance", toAcc.Balance,
+		"value", tx.Value)
+
+	result := bc.AccountState.Transfer(tx.Form.Address(), tx.To.Address(), tx.Value)
+
+	if result != nil {
+		bc.logger.Log("msg", "On-chain transfer failed=>>>>>>>>>>>>>", "from", tx.Form.Address(), "to", tx.To.Address())
+	} else {
+		bc.logger.Log("msg", "after transfe successful =>>>>>>>>",
+			"from", tx.Form.Address(),
+			"from-balance", fromAcc.Balance,
+			"to", tx.To.Address(),
+			"to-balance", toAcc.Balance,
+			"value", tx.Value)
+	}
+
+	return result
+}
+
 // 对每个区块里的事务集合，进行处理，这里是单个事务
 func (bc *BlockChain) handleTransaction(tx *Transaction) error {
 	// If we have data inside execute that data on the VM.
@@ -152,11 +198,11 @@ func (bc *BlockChain) handleTransaction(tx *Transaction) error {
 	}
 
 	// Handle the native transaction here
-	// if tx.Value > 0 {
-	// 	if err := bc.handleNativeTransfer(tx); err != nil {
-	// 		return err
-	// 	}
-	// }
+	if tx.Value > 0 {
+		if err := bc.handleNativeTransfer(tx); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

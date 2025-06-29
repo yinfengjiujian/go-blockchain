@@ -37,9 +37,9 @@ func main() {
 
 	time.Sleep(1 * time.Second)
 
-	// if err := sendTransaction(privaKey); err != nil {
-	// 	panic(err)
-	// }
+	if err := sendTransferTransaction(privaKey, localNde); err != nil {
+		panic(err)
+	}
 
 	collectionOwnerPrivKey := crypto.GeneratePrivateKey()
 	collectionHash := createCollectionTx(collectionOwnerPrivKey)
@@ -72,12 +72,18 @@ func makeServer(id string, pk *crypto.PrivateKey, addr string, seedNodes []strin
 	return service
 }
 
-func sendTransaction(privKey crypto.PrivateKey) error {
+func sendTransferTransaction(privKey crypto.PrivateKey, server *network.Server) error {
 	toPrivKey := crypto.GeneratePrivateKey()
-
 	tx := core.NewTransaction(nil)
 	tx.To = toPrivKey.PublicKey()
-	tx.Value = 666
+	tx.Value = 200
+
+	// 创建账户，并且赋值一定的金额
+	fromAcc := server.Chain.AccountState.CreateAccount(privKey.PublicKey().Address())
+	fromAcc.Balance = uint64(2000)
+
+	toAcc := server.Chain.AccountState.CreateAccount(tx.To.Address())
+	toAcc.Balance = uint64(0)
 
 	if err := tx.Sign(privKey); err != nil {
 		return err

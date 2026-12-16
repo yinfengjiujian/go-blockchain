@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/gob"
 	"fmt"
-	"math/rand"
 
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
@@ -46,7 +45,7 @@ type Transaction struct {
 func NewTransaction(data []byte) *Transaction {
 	return &Transaction{
 		Data:  data,
-		Nonce: rand.Int63n(100000000000000),
+		Nonce: 0,
 	}
 }
 
@@ -58,13 +57,14 @@ func (tr *Transaction) Hash(hasher Hasher[*Transaction]) types.Hash {
 }
 
 func (tr *Transaction) Sign(privateKey crypto.PrivateKey) error {
+	tr.Form = privateKey.PublicKey()
+	tr.hash = types.Hash{}
 	hash := tr.Hash(TxHasher{})
 	sig, err := privateKey.Sign(hash.ToSlice())
 	if err != nil {
 		return err
 	}
 
-	tr.Form = privateKey.PublicKey()
 	tr.Signature = sig
 
 	return nil
@@ -74,8 +74,12 @@ func (tr *Transaction) Verify() error {
 	if tr.Signature == nil {
 		return fmt.Errorf("transaction has not signature")
 	}
+	if len(tr.Form) == 0 {
+		return fmt.Errorf("transaction has no sender public key")
+	}
 
-	hash := tr.Hash(TxHasher{})
+	// Recompute hash directly so any post-sign mutation invalidates verification.
+	hash := TxHasher{}.Hash(tr)
 	if !tr.Signature.Verify(tr.Form, hash.ToSlice()) {
 		return fmt.Errorf("invalid transaction signature")
 	}

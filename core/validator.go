@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 )
@@ -50,5 +51,14 @@ func (bv *BlockValidator) ValidateBlock(b *Block) error {
 	if err := b.Verify(); err != nil {
 		return err
 	}
+
+	// PoA round-robin validator check when a validator set is configured.
+	if expected, ok := bv.bc.ExpectedValidator(b.Height); ok {
+		if !bytes.Equal(b.Validator, expected) {
+			return fmt.Errorf("unexpected validator (%s) for height %d, expected (%s)",
+				b.Validator.Address(), b.Height, expected.Address())
+		}
+	}
+
 	return nil
 }

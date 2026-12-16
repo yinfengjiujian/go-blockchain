@@ -3,7 +3,7 @@ package core
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/gob"
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -28,10 +28,19 @@ type Block struct {
 }
 
 func (h *Header) Bytes() []byte {
-	buf := &bytes.Buffer{}
-	enc := gob.NewEncoder(buf)
-	enc.Encode(h)
-	return buf.Bytes()
+	buf := make([]byte, 0, 4+32+32+8+4)
+	var u32 [4]byte
+	var u64 [8]byte
+
+	binary.BigEndian.PutUint32(u32[:], h.Version)
+	buf = append(buf, u32[:]...)
+	buf = append(buf, h.DataHash[:]...)
+	buf = append(buf, h.PrevBlockHash[:]...)
+	binary.BigEndian.PutUint64(u64[:], uint64(h.Timestamp))
+	buf = append(buf, u64[:]...)
+	binary.BigEndian.PutUint32(u32[:], h.Height)
+	buf = append(buf, u32[:]...)
+	return buf
 }
 
 func NewBlockFormPreHeader(prevHeader *Header, trs []*Transaction) (*Block, error) {
@@ -112,10 +121,17 @@ func (b *Block) Encode(enc Encoder[*Block]) error {
 }
 
 func CalculateDataHash(trs []*Transaction) (types.Hash, error) {
-	var buf = bytes.Buffer{}
+	buf := &bytes.Buffer{}
 	for _, tr := range trs {
-		if err := tr.Encode(NewGobTxEncoder(&buf)); err != nil {
-			return types.Hash{}, fmt.Errorf("failed to encode transaction: %w", err)
+		h := TxHasher{}.Hash(tr)
+		buf.Write(h[:])
+		if tr.Signature != nil {
+			if tr.Signature.R != nil {
+				writeLenBytes(buf, tr.Signature.R.Bytes())
+			}
+			if tr.Signature.S != nil {
+				writeLenBytes(buf, tr.Signature.S.Bytes())
+			}
 		}
 	}
 	hash := sha256.Sum256(buf.Bytes())

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/yinfengjiujian/blockChain/core"
@@ -8,10 +9,9 @@ import (
 )
 
 type TxPool struct {
-	all     *TxSortedMap
-	pending *TxSortedMap
-	// The maxLength of the total pool of transactions.
-	// When the pool is full we will prune the oldest transaction.
+	mu        sync.Mutex
+	all       *TxSortedMap
+	pending   *TxSortedMap
 	maxLength int
 }
 
@@ -24,29 +24,51 @@ func NewTxPool(maxLength int) *TxPool {
 }
 
 func (p *TxPool) Add(tx *core.Transaction) {
-	// prune the oldest transaction that is sitting in the all pool
-	if p.all.Count() == p.maxLength {
-		oldest := p.all.First()
-		p.all.Remove(oldest.Hash(core.TxHasher{}))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	hash := tx.Hash(core.TxHasher{})
+	if p.all.Contains(hash) {
+		return
 	}
 
-	if !p.all.Contains(tx.Hash(core.TxHasher{})) {
-		p.all.Add(tx)
-		p.pending.Add(tx)
+	// Prune the oldest transaction from both all and pending when full.
+	if p.all.Count() >= p.maxLength {
+		if oldest := p.all.First(); oldest != nil {
+			oldestHash := oldest.Hash(core.TxHasher{})
+			p.all.Remove(oldestHash)
+			p.pending.Remove(oldestHash)
+		}
 	}
+
+	p.all.Add(tx)
+	p.pending.Add(tx)
 }
 
 func (p *TxPool) Contains(hash types.Hash) bool {
 	return p.all.Contains(hash)
 }
 
-// Pending returns a slice of transactions that are in the pending pool
+// Pending returns a thread-safe snapshot of pending transactions ordered by Nonce ascending.
 func (p *TxPool) Pending() []*core.Transaction {
-	return p.pending.txx.Data
+	txs := p.pending.Copy()
+	sort.SliceStable(txs, func(i, j int) bool {
+		if txs[i].Nonce != txs[j].Nonce {
+			return txs[i].Nonce < txs[j].Nonce
+		}
+		return txs[i].FirstSeen() < txs[j].FirstSeen()
+	})
+	return txs
 }
 
 func (p *TxPool) ClearPending() {
 	p.pending.Clear()
+}
+
+func (p *TxPool) RemovePending(hashes ...types.Hash) {
+	for _, h := range hashes {
+		p.pending.Remove(h)
+	}
 }
 
 func (p *TxPool) PendingCount() int {
@@ -70,6 +92,9 @@ func (t *TxSortedMap) First() *core.Transaction {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
 
+	if t.txx.Len() == 0 {
+		return nil
+	}
 	first := t.txx.Get(0)
 	return t.lookup[first.Hash(core.TxHasher{})]
 }
@@ -97,8 +122,19 @@ func (t *TxSortedMap) Remove(h types.Hash) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	t.txx.Remove(t.lookup[h])
-	delete(t.lookup, h)
+	if tx, ok := t.lookup[h]; ok {
+		t.txx.Remove(tx)
+		delete(t.lookup, h)
+	}
+}
+
+func (t *TxSortedMap) Copy() []*core.Transaction {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	out := make([]*core.Transaction, len(t.txx.Data))
+	copy(out, t.txx.Data)
+	return out
 }
 
 func (t *TxSortedMap) Count() int {

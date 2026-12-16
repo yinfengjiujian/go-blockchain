@@ -1,6 +1,8 @@
 package routes
 
 import (
+	"context"
+
 	"github.com/labstack/echo/v4"
 )
 
@@ -24,5 +26,10 @@ type RouteModule interface {
 
 // 不导出Start方法，改为Run
 func (r *Router) Run(addr string) error {
+	r.echo.HideBanner = true
 	return r.echo.Start(addr)
+}
+
+func (r *Router) Shutdown(ctx context.Context) error {
+	return r.echo.Shutdown(ctx)
 }

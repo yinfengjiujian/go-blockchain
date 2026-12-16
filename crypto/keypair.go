@@ -43,6 +43,28 @@ func GeneratePrivateKey() PrivateKey {
 	return NewPrivateKeyFromReader(rand.Reader)
 }
 
+// NewPrivateKeyFromSeed deterministically derives a P-256 ECDSA keypair from an arbitrary seed.
+func NewPrivateKeyFromSeed(seed string) PrivateKey {
+	curve := elliptic.P256()
+	sum := sha256.Sum256([]byte(seed))
+	nMinusOne := new(big.Int).Sub(curve.Params().N, big.NewInt(1))
+	d := new(big.Int).SetBytes(sum[:])
+	d.Mod(d, nMinusOne)
+	d.Add(d, big.NewInt(1))
+
+	x, y := curve.ScalarBaseMult(d.Bytes())
+	return PrivateKey{
+		key: &ecdsa.PrivateKey{
+			PublicKey: ecdsa.PublicKey{
+				Curve: curve,
+				X:     x,
+				Y:     y,
+			},
+			D: d,
+		},
+	}
+}
+
 func (k PrivateKey) PublicKey() PublicKey {
 	return elliptic.MarshalCompressed(k.key.PublicKey, k.key.PublicKey.X, k.key.PublicKey.Y)
 }

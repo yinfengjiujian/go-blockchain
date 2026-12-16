@@ -29,18 +29,23 @@ func (h Hash) String() string {
 	return hex.EncodeToString(h.ToSlice())
 }
 
-func HashFormBytes(b []byte) Hash {
+// HashFromBytes converts a 32-byte slice into a Hash without panicking.
+func HashFromBytes(b []byte) (Hash, error) {
 	if len(b) != 32 {
-		msg := fmt.Sprintf("given bytes with length %d should be 32", len(b))
-		panic(msg)
+		return Hash{}, fmt.Errorf("given bytes with length %d should be 32", len(b))
 	}
 
 	var value [32]uint8
-	for i := 0; i < 32; i++ {
-		value[i] = b[i]
-	}
+	copy(value[:], b)
+	return Hash(value), nil
+}
 
-	return Hash(value)
+func HashFormBytes(b []byte) Hash {
+	h, err := HashFromBytes(b)
+	if err != nil {
+		panic(err.Error())
+	}
+	return h
 }
 
 func RandomBytes(size int) []byte {

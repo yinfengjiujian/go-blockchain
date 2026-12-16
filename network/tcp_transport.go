@@ -15,6 +15,13 @@ type TCPPeer struct {
 	mu       sync.Mutex
 }
 
+func (p *TCPPeer) Close() error {
+	if p.conn != nil {
+		return p.conn.Close()
+	}
+	return nil
+}
+
 /**
 ✅ 问题背景
 在构建基于 Go + TCP + Gob 的区块链网络通信模块时，程序运行中频繁报错：
@@ -92,14 +99,19 @@ func (p *TCPPeer) Send(data []byte) error {
 	return err
 }
 
-func (p *TCPPeer) readLoop(rpcCh chan RPC) {
+func (p *TCPPeer) readLoop(rpcCh chan RPC, leaveCh chan<- *TCPPeer) {
+	defer func() {
+		if leaveCh != nil {
+			leaveCh <- p
+		}
+		_ = p.Close()
+	}()
+
 	for {
 		// 读取4字节长度前缀
 		lengthBuf := make([]byte, 4)
 		if _, err := io.ReadFull(p.conn, lengthBuf); err != nil {
-			if err == io.EOF {
-				fmt.Printf("peer %s closed connection\n", p.conn.RemoteAddr())
-			} else {
+			if err != io.EOF {
 				fmt.Printf("read length error from %s: %v\n", p.conn.RemoteAddr(), err)
 			}
 			return
@@ -131,13 +143,27 @@ type TCPTransport struct {
 	peerCh     chan *TCPPeer
 	listenAddr string
 	listener   net.Listener
+	quitCh     chan struct{}
 }
 
 func NewTCPTransport(addr string, peerCh chan *TCPPeer) *TCPTransport {
 	return &TCPTransport{
 		listenAddr: addr,
 		peerCh:     peerCh,
+		quitCh:     make(chan struct{}),
 	}
+}
+
+func (t *TCPTransport) Close() error {
+	select {
+	case <-t.quitCh:
+	default:
+		close(t.quitCh)
+	}
+	if t.listener != nil {
+		return t.listener.Close()
+	}
+	return nil
 }
 
 func (t *TCPTransport) Start() error {
@@ -158,6 +184,11 @@ func (t *TCPTransport) AcceptLoop() {
 	for {
 		conn, err := t.listener.Accept()
 		if err != nil {
+			select {
+			case <-t.quitCh:
+				return
+			default:
+			}
 			fmt.Printf("accept error from :  %+v\n", err)
 			continue
 		}

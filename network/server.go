@@ -2,10 +2,13 @@ package network
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -16,36 +19,46 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
-var (
-	defaultBlockTime = 2 * time.Second
-	prevaKey         = crypto.GeneratePrivateKey()
+const (
+	defaultBlockTime    = 2 * time.Second
+	defaultSyncInterval = 500 * time.Millisecond
+	maxSyncBatchSize    = uint32(20)
 )
 
 type ServerOpts struct {
-	APIListenAddr string
-	SeedNodes     []string
-	ID            string
-	Logger        log.Logger
-	ListenAddr    string
-	TCPTransport  *TCPTransport
-	RPCDecodeFunc RPCDecodeFunc
-	RPCProcessor  RPCProcessor
-	BlockTime     time.Duration
-	PrivateKey    *crypto.PrivateKey
+	APIListenAddr     string
+	SeedNodes         []string
+	ID                string
+	Logger            log.Logger
+	ListenAddr        string
+	DataDir           string
+	Store             core.Storage
+	Genesis           *core.Block
+	GenesisAllocation map[types.Address]uint64
+	Validators        []crypto.PublicKey
+	RPCDecodeFunc     RPCDecodeFunc
+	RPCProcessor      RPCProcessor
+	BlockTime         time.Duration
+	PrivateKey        *crypto.PrivateKey
 }
 
 type Server struct {
 	ServerOpts
 	mu           sync.RWMutex
+	blockMu      sync.Mutex
 	peerMap      map[net.Addr]*TCPPeer
+	syncTargets  map[string]uint32
 	peerCh       chan *TCPPeer
+	peerLeaveCh  chan *TCPPeer
 	TCPTransport *TCPTransport
 	memTxpool    *TxPool
 	Chain        *core.BlockChain
 	isValidator  bool
 	rpcChannel   chan RPC
 	quitChannel  chan struct{}
+	stopOnce     sync.Once
 	txChan       chan *core.Transaction
+	apiServer    *api.ServiceAPI
 }
 
 func NewService(opt ServerOpts) (*Server, error) {
@@ -59,84 +72,148 @@ func NewService(opt ServerOpts) (*Server, error) {
 
 	if opt.Logger == nil {
 		opt.Logger = log.NewLogfmtLogger(os.Stderr)
-		opt.Logger = log.With(opt.Logger, "addr", opt.ID)
+		opt.Logger = log.With(opt.Logger, "node", opt.ID)
 	}
 
-	chain, err := core.NewBlockChain(opt.Logger, genesisBlock())
+	store := opt.Store
+	if store == nil && opt.DataDir != "" {
+		dbPath := filepath.Join(opt.DataDir, "chain.db")
+		boltStore, err := core.NewBoltStore(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("init disk storage at %s: %w", dbPath, err)
+		}
+		store = boltStore
+		opt.Logger.Log("msg", "initialized bbolt disk storage", "path", dbPath)
+	}
+	if store == nil {
+		store = core.NewMemoryStore()
+	}
+
+	genesis := opt.Genesis
+	if genesis == nil {
+		genesis = DefaultGenesisBlock()
+	}
+
+	chain, err := core.NewBlockChainWithConfig(core.BlockChainConfig{
+		Logger:            opt.Logger,
+		Genesis:           genesis,
+		Store:             store,
+		Validators:        opt.Validators,
+		GenesisAllocation: opt.GenesisAllocation,
+	})
 	if err != nil {
+		_ = store.Close()
 		return nil, err
 	}
 
-	// channel being used to communicate between this JSON RPC server
-	// and the node that will process this message
 	txChan := make(chan *core.Transaction, 1000)
 
+	var serverApi *api.ServiceAPI
 	if len(opt.APIListenAddr) > 0 {
 		cfg := &api.ServerConfig{
 			Logger:     opt.Logger,
 			ListenAddr: opt.APIListenAddr,
+			NodeID:     opt.ID,
+			DataDir:    opt.DataDir,
 		}
-		serverApi := api.NewServerAPI(*cfg, chain, txChan)
-		go serverApi.StartAPI()
-		opt.Logger.Log("msg", "JSON API Server running", "port:", opt.APIListenAddr)
+		serverApi = api.NewServerAPI(*cfg, chain, txChan)
+		go func() {
+			if err := serverApi.StartAPI(); err != nil && err != http.ErrServerClosed {
+				opt.Logger.Log("msg", "HTTP API server stopped", "err", err)
+			}
+		}()
+		opt.Logger.Log("msg", "HTTP API server running", "port", opt.APIListenAddr)
 	}
 
-	peerCh := make(chan *TCPPeer)
+	peerCh := make(chan *TCPPeer, 32)
+	peerLeaveCh := make(chan *TCPPeer, 32)
 	tr := NewTCPTransport(opt.ListenAddr, peerCh)
 	s := &Server{
 		ServerOpts:   opt,
 		TCPTransport: tr,
 		peerMap:      make(map[net.Addr]*TCPPeer),
+		syncTargets:  make(map[string]uint32),
 		peerCh:       peerCh,
+		peerLeaveCh:  peerLeaveCh,
 		Chain:        chain,
 		memTxpool:    NewTxPool(1000),
 		isValidator:  opt.PrivateKey != nil,
 		rpcChannel:   make(chan RPC, 1024),
-		quitChannel:  make(chan struct{}, 1),
+		quitChannel:  make(chan struct{}),
 		txChan:       txChan,
+		apiServer:    serverApi,
 	}
-
-	s.TCPTransport.peerCh = peerCh
 
 	if s.RPCProcessor == nil {
 		s.RPCProcessor = s
 	}
 
-	if s.isValidator {
-		go s.ValidatorLoop()
-	}
 	return s, nil
+}
+
+// DefaultGenesisBlock creates a deterministic genesis block shared across all nodes.
+func DefaultGenesisBlock() *core.Block {
+	genesisKey := crypto.NewPrivateKeyFromSeed("duanBlock-deterministic-genesis-v1")
+	dataHash, _ := core.CalculateDataHash(nil)
+	header := &core.Header{
+		Version:   1,
+		DataHash:  dataHash,
+		Height:    0,
+		Timestamp: 1700000000000000000,
+	}
+
+	b, _ := core.NewBlock(header, nil)
+	if err := b.Sign(genesisKey); err != nil {
+		panic(err)
+	}
+	return b
 }
 
 func (s *Server) bootstrapNetwork() {
 	for _, addr := range s.SeedNodes {
-		fmt.Println("trying to connect to ", addr)
+		if addr == "" || addr == s.ListenAddr {
+			continue
+		}
+		s.Logger.Log("msg", "dialing seed node", "seed", addr)
 
 		go func(addr string) {
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				fmt.Printf("could not connect to %+v\n", conn)
-				return
+			var conn net.Conn
+			var err error
+			for attempt := 0; attempt < 5; attempt++ {
+				select {
+				case <-s.quitChannel:
+					return
+				default:
+				}
+				conn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+				if err == nil {
+					s.peerCh <- &TCPPeer{
+						conn:     conn,
+						outgoing: true,
+					}
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
 			}
-
-			s.peerCh <- &TCPPeer{
-				conn:     conn,
-				outgoing: true,
-			}
-
+			s.Logger.Log("msg", "could not connect to seed", "seed", addr, "err", err)
 		}(addr)
-
 	}
 }
 
 func (s *Server) Start() {
-	s.TCPTransport.Start()
+	if err := s.TCPTransport.Start(); err != nil {
+		s.Logger.Log("msg", "failed to start TCP transport", "err", err)
+		return
+	}
 
-	time.Sleep(1 * time.Second)
+	if s.isValidator {
+		go s.ValidatorLoop()
+	}
 
+	time.Sleep(300 * time.Millisecond)
 	s.bootstrapNetwork()
 
-	s.Logger.Log("msg", "accepting TCP connection on", "addr", s.ListenAddr, "id", s.ID)
+	s.Logger.Log("msg", "node started", "listen", s.ListenAddr, "height", s.Chain.Height())
 
 needStop:
 	for {
@@ -147,19 +224,30 @@ needStop:
 			s.peerMap[addr] = peer
 			s.mu.Unlock()
 
-			go peer.readLoop(s.rpcChannel)
+			go peer.readLoop(s.rpcChannel, s.peerLeaveCh)
 
 			if err := s.sendGetStatusMessage(peer); err != nil {
 				s.Logger.Log("msg", "failed to send getStatus", "addr", addr, "err", err)
 				continue
 			}
 
-			s.Logger.Log("msg", "peer added to the server", "outgoing", peer.outgoing,
-				"addr", peer.conn.RemoteAddr())
+			s.Logger.Log("msg", "peer connected", "outgoing", peer.outgoing, "addr", addr)
+
+		case peer := <-s.peerLeaveCh:
+			if peer != nil && peer.conn != nil {
+				addr := peer.conn.RemoteAddr()
+				s.mu.Lock()
+				delete(s.peerMap, addr)
+				delete(s.syncTargets, addr.String())
+				s.mu.Unlock()
+				s.Logger.Log("msg", "peer disconnected", "addr", addr)
+			}
+
 		case tx := <-s.txChan:
 			if err := s.ProcessorTransaction(tx); err != nil {
-				s.Logger.Log("process Tx error", err)
+				s.Logger.Log("msg", "process tx failed", "err", err)
 			}
+
 		case rpc := <-s.rpcChannel:
 			msg, err := s.RPCDecodeFunc(rpc)
 			if err != nil {
@@ -171,13 +259,36 @@ needStop:
 					s.Logger.Log("msg", "failed to process RPC message", "err", err)
 				}
 			}
+
 		case <-s.quitChannel:
 			s.Logger.Log("msg", "server shutting down")
 			break needStop
 		}
 	}
+}
 
-	s.Logger.Log("msg", "Server is shutting down")
+func (s *Server) Stop() {
+	s.stopOnce.Do(func() {
+		close(s.quitChannel)
+		_ = s.TCPTransport.Close()
+
+		if s.apiServer != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.apiServer.Shutdown(ctx)
+			cancel()
+		}
+
+		s.mu.Lock()
+		for addr, peer := range s.peerMap {
+			_ = peer.Close()
+			delete(s.peerMap, addr)
+		}
+		s.mu.Unlock()
+
+		if err := s.Chain.Close(); err != nil {
+			s.Logger.Log("msg", "error closing blockchain storage", "err", err)
+		}
+	})
 }
 
 func (s *Server) ValidatorLoop() {
@@ -185,15 +296,20 @@ func (s *Server) ValidatorLoop() {
 	defer ticker.Stop()
 
 	s.Logger.Log(
-		"msg",
-		"Starting validator loop",
-		"blockTime",
-		s.BlockTime,
+		"msg", "starting validator loop",
+		"blockTime", s.BlockTime,
+		"validator", s.PrivateKey.PublicKey().Address(),
 	)
 
 	for {
 		select {
 		case <-ticker.C:
+			nextHeight := s.Chain.Height() + 1
+			if expected, hasPoA := s.Chain.ExpectedValidator(nextHeight); hasPoA {
+				if !bytes.Equal(s.PrivateKey.PublicKey(), expected) {
+					continue
+				}
+			}
 			if err := s.createNewBlock(); err != nil {
 				s.Logger.Log("msg", "failed to create block", "err", err)
 			}
@@ -209,7 +325,7 @@ func (s *Server) ProcessorMessage(msg *DecodedMessage) error {
 	case *core.Transaction:
 		return s.ProcessorTransaction(data)
 	case *core.Block:
-		return s.ProcessorBlock(data)
+		return s.ProcessorBlock(msg.From, data)
 	case *GetStatusMessage:
 		return s.ProcessorGetStatusMessage(msg.From, data)
 	case *StatusMessage:
@@ -224,21 +340,29 @@ func (s *Server) ProcessorMessage(msg *DecodedMessage) error {
 }
 
 func (s *Server) ProcessGetBlocksMessage(from net.Addr, data *GetBlocksMessage) error {
-	s.Logger.Log("msg", "received getBlocks message", "from", from)
-
-	var (
-		blocks    = []*core.Block{}
-		ourHeight = s.Chain.Height()
-	)
-	if data.To == 0 {
-		for i := data.Form; i <= ourHeight; i++ {
-			block, err := s.Chain.GetBlock(i)
-			if err != nil {
-				return err
-			}
-			blocks = append(blocks, block)
-		}
+	ourHeight := s.Chain.Height()
+	if data.Form > ourHeight {
+		return nil
 	}
+
+	endHeight := data.To
+	if endHeight == 0 || endHeight > ourHeight {
+		endHeight = ourHeight
+	}
+	if endHeight-data.Form+1 > maxSyncBatchSize {
+		endHeight = data.Form + maxSyncBatchSize - 1
+	}
+
+	blocks := make([]*core.Block, 0, endHeight-data.Form+1)
+	for i := data.Form; i <= endHeight; i++ {
+		block, err := s.Chain.GetBlock(i)
+		if err != nil {
+			return err
+		}
+		blocks = append(blocks, block)
+	}
+
+	s.Logger.Log("msg", "sending blocks batch", "to", from, "fromHeight", data.Form, "toHeight", endHeight, "count", len(blocks))
 
 	blocksMsg := &BlocksMessage{
 		Blocks: blocks,
@@ -250,51 +374,65 @@ func (s *Server) ProcessGetBlocksMessage(from net.Addr, data *GetBlocksMessage) 
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	msg := NewMessage(MessageTypeBlocks, buf.Bytes())
 	peer, ok := s.peerMap[from]
+	s.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("peer %s not known", peer.conn.RemoteAddr())
+		return fmt.Errorf("peer %s not known", from)
 	}
 
+	msg := NewMessage(MessageTypeBlocks, buf.Bytes())
 	return peer.Send(msg.Bytes())
 }
 
 func (s *Server) ProcessBlocksMessage(from net.Addr, data *BlocksMessage) error {
-	s.Logger.Log("msg", "received blocks message", "from", from)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.Logger.Log("msg", "received blocks batch", "from", from, "count", len(data.Blocks))
 
-	for index, block := range data.Blocks {
+	s.blockMu.Lock()
+	defer s.blockMu.Unlock()
+
+	addedHashes := make([]types.Hash, 0)
+	for _, block := range data.Blocks {
 		if err := s.Chain.AddBlock(block); err != nil {
-			fmt.Printf("adding  block error (%v) with %+v\n", index, err)
-			continue
+			if err == core.ErrBlockKnown {
+				continue
+			}
+			s.Logger.Log("msg", "adding synced block error", "height", block.Height, "err", err)
+			break
 		}
+		for _, tx := range block.Transactions {
+			addedHashes = append(addedHashes, tx.Hash(core.TxHasher{}))
+		}
+	}
+	if len(addedHashes) > 0 {
+		s.memTxpool.RemovePending(addedHashes...)
 	}
 	return nil
 }
 
-// 接到块同步消息，进行同步操作
 func (s *Server) ProcessStatusMessage(from net.Addr, data *StatusMessage) error {
-	s.Logger.Log("msg", "received status message", "from", from)
+	ourHeight := s.Chain.Height()
+	s.Logger.Log("msg", "received status message", "from", from, "remote-height", data.CurrentHeight, "my-height", ourHeight)
 
-	if data.CurrentHeight <= s.Chain.Height() {
-		// 接到的消息对应的块高度比我这个节点还要低，那么不需要操作了
-		s.Logger.Log("msg", "cannot sync blockHeight to low",
-			"my-height", s.Chain.Height(),
-			"remote-height", data.CurrentHeight,
-			"addr", from)
+	if data.CurrentHeight <= ourHeight {
 		return nil
 	}
 
-	go s.requestBlocksLoop(from)
+	peerKey := from.String()
+	s.mu.Lock()
+	prevTarget, alreadySyncing := s.syncTargets[peerKey]
+	if data.CurrentHeight > prevTarget {
+		s.syncTargets[peerKey] = data.CurrentHeight
+	}
+	s.mu.Unlock()
+
+	if !alreadySyncing {
+		go s.requestBlocksLoop(from)
+	}
 
 	return nil
 }
 
-// 请求进行区块同步消息处理  这个家伙是后来的，要同步别人
 func (s *Server) ProcessorGetStatusMessage(from net.Addr, data *GetStatusMessage) error {
-	s.Logger.Log("msg", "received getStatus message", "from", from)
 	statusMessage := &StatusMessage{
 		CurrentHeight: s.Chain.Height(),
 		ID:            s.ID,
@@ -305,45 +443,54 @@ func (s *Server) ProcessorGetStatusMessage(from net.Addr, data *GetStatusMessage
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	peer, ok := s.peerMap[from]
+	s.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("peer %s not known", peer.conn.RemoteAddr())
+		return fmt.Errorf("peer %s not known", from)
 	}
 	msg := NewMessage(MessageTypeStatus, buf.Bytes())
-
 	return peer.Send(msg.Bytes())
 }
 
-func (s *Server) ProcessorBlock(block *core.Block) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.Chain.AddBlock(block); err != nil {
+func (s *Server) ProcessorBlock(from net.Addr, block *core.Block) error {
+	s.blockMu.Lock()
+	ourHeight := s.Chain.Height()
+	if block.Height > ourHeight+1 && from != nil {
+		s.blockMu.Unlock()
+		return s.ProcessStatusMessage(from, &StatusMessage{CurrentHeight: block.Height})
+	}
+	err := s.Chain.AddBlock(block)
+	if err != nil {
+		s.blockMu.Unlock()
 		return err
 	}
+
+	txHashes := make([]types.Hash, len(block.Transactions))
+	for i, tx := range block.Transactions {
+		txHashes[i] = tx.Hash(core.TxHasher{})
+	}
+	s.memTxpool.RemovePending(txHashes...)
+	s.blockMu.Unlock()
+
 	go s.BroadcastBlock(block)
 	return nil
 }
 
 func (s *Server) ProcessorTransaction(tx *core.Transaction) error {
-
 	hash := tx.Hash(core.TxHasher{})
 
 	if s.memTxpool.Contains(hash) {
 		return nil
 	}
 
-	if err := tx.Verify(); err != nil {
+	if err := s.Chain.ValidateTxForPool(tx); err != nil {
 		return err
 	}
 
 	tx.SetFirstSeen(time.Now().UnixNano())
-
-	// 广播消息
-	go s.BroadcastTx(tx)
-
 	s.memTxpool.Add(tx)
+
+	go s.BroadcastTx(tx)
 
 	return nil
 }
@@ -367,7 +514,6 @@ func (s *Server) BroadcastBlock(b *core.Block) error {
 	}
 
 	msg := NewMessage(MessageTypeBlock, buf.Bytes())
-
 	return s.Broadcast(msg.Bytes())
 }
 
@@ -380,7 +526,6 @@ func (s *Server) BroadcastTx(tr *core.Transaction) error {
 	return s.Broadcast(msg.Bytes())
 }
 
-// 广播交易
 func (s *Server) Broadcast(payload []byte) error {
 	s.mu.RLock()
 	peers := make(map[net.Addr]*TCPPeer, len(s.peerMap))
@@ -390,30 +535,29 @@ func (s *Server) Broadcast(payload []byte) error {
 	s.mu.RUnlock()
 
 	for addr, peer := range peers {
-		// 发送前判断连接是否已经关闭（防御性）
-		if peer.conn == nil {
+		if peer == nil || peer.conn == nil {
 			continue
 		}
-
 		if err := peer.Send(payload); err != nil {
-			s.Logger.Log("msg", "broadcast error, removing peer", "peer", addr, "err", err)
+			s.Logger.Log("msg", "broadcast error", "peer", addr, "err", err)
 		}
 	}
 	return nil
 }
 
 func (s *Server) createNewBlock() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.blockMu.Lock()
+	defer s.blockMu.Unlock()
 
 	currentHeader, err := s.Chain.GetHeader(s.Chain.Height())
 	if err != nil {
 		return err
 	}
 
-	trs := s.memTxpool.Pending()
+	candidates := s.memTxpool.Pending()
+	validTxs, dropHashes := s.Chain.FilterExecutableTxs(candidates)
 
-	block, err := core.NewBlockFormPreHeader(currentHeader, trs)
+	block, err := core.NewBlockFormPreHeader(currentHeader, validTxs)
 	if err != nil {
 		return err
 	}
@@ -426,66 +570,71 @@ func (s *Server) createNewBlock() error {
 		return err
 	}
 
-	s.memTxpool.ClearPending()
+	toRemove := make([]types.Hash, 0, len(validTxs)+len(dropHashes))
+	for _, tx := range validTxs {
+		toRemove = append(toRemove, tx.Hash(core.TxHasher{}))
+	}
+	toRemove = append(toRemove, dropHashes...)
+	if len(toRemove) > 0 {
+		s.memTxpool.RemovePending(toRemove...)
+	}
 
 	go s.BroadcastBlock(block)
 
 	return nil
 }
 
-func genesisBlock() *core.Block {
-	header := &core.Header{
-		Version:   1,
-		DataHash:  types.Hash{},
-		Height:    0,
-		Timestamp: 000000,
-	}
+func (s *Server) requestBlocksLoop(from net.Addr) {
+	peerKey := from.String()
+	defer func() {
+		s.mu.Lock()
+		delete(s.syncTargets, peerKey)
+		s.mu.Unlock()
+	}()
 
-	b, _ := core.NewBlock(header, nil)
-	if err := b.Sign(prevaKey); err != nil {
-		panic(err)
-	}
-	return b
-}
-
-// TODO: Find a way to make sure we dont keep syncing when we are at the highest
-// block height in the network.
-func (s *Server) requestBlocksLoop(peer net.Addr) error {
-	ticker := time.NewTicker(3 * time.Second)
-
-	s.mu.RLock()
-	peers := make(map[net.Addr]*TCPPeer, len(s.peerMap))
-	for addr, peer := range s.peerMap {
-		peers[addr] = peer
-	}
-	s.mu.RUnlock()
+	ticker := time.NewTicker(defaultSyncInterval)
+	defer ticker.Stop()
 
 	for {
 		ourHeight := s.Chain.Height()
 
-		s.Logger.Log("msg", "requesting new blocks", "requesting-height", ourHeight+1)
+		s.mu.RLock()
+		targetHeight, hasTarget := s.syncTargets[peerKey]
+		peer, hasPeer := s.peerMap[from]
+		s.mu.RUnlock()
 
-		// In this case we are 100% sure that the node has blocks heigher than us.
+		if !hasPeer || !hasTarget || ourHeight >= targetHeight {
+			s.Logger.Log("msg", "block sync caught up", "height", ourHeight, "target", targetHeight)
+			return
+		}
+
+		toHeight := ourHeight + maxSyncBatchSize
+		if toHeight > targetHeight {
+			toHeight = targetHeight
+		}
+
+		s.Logger.Log("msg", "requesting blocks batch", "fromHeight", ourHeight+1, "toHeight", toHeight, "target", targetHeight)
+
 		getBlocksMessage := &GetBlocksMessage{
 			Form: ourHeight + 1,
-			To:   0,
+			To:   toHeight,
 		}
 
 		buf := new(bytes.Buffer)
 		if err := gob.NewEncoder(buf).Encode(getBlocksMessage); err != nil {
-			return err
+			return
 		}
 
 		msg := NewMessage(MessageTypeGetBlocks, buf.Bytes())
-		peer, ok := peers[peer]
-		if !ok {
-			return fmt.Errorf("peer %s not known", peer.conn.RemoteAddr())
-		}
-
 		if err := peer.Send(msg.Bytes()); err != nil {
-			s.Logger.Log("error", "failed to send to peer", "err", err, "peer", peer)
+			s.Logger.Log("msg", "failed to send GetBlocks", "err", err, "peer", from)
+			return
 		}
 
-		<-ticker.C
+		select {
+		case <-ticker.C:
+		case <-s.quitChannel:
+			return
+		}
 	}
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 
 	"github.com/yinfengjiujian/blockChain/types"
@@ -15,8 +16,27 @@ var (
 
 type Account struct {
 	Address types.Address
-	Balance uint64
+	Balance *big.Int
 	Nonce   uint64
+}
+
+func (a *Account) BalanceBig() *big.Int {
+	if a.Balance == nil {
+		return big.NewInt(0)
+	}
+	return a.Balance
+}
+
+func cloneAccount(a Account) Account {
+	bal := big.NewInt(0)
+	if a.Balance != nil {
+		bal = new(big.Int).Set(a.Balance)
+	}
+	return Account{
+		Address: a.Address,
+		Balance: bal,
+		Nonce:   a.Nonce,
+	}
 }
 
 type AccountState struct {
@@ -37,7 +57,7 @@ func (s *AccountState) CreateAccount(address types.Address) *Account {
 	if acc, ok := s.accounts[address]; ok {
 		return acc
 	}
-	acc := &Account{Address: address, Balance: 0, Nonce: 0}
+	acc := &Account{Address: address, Balance: big.NewInt(0), Nonce: 0}
 	s.accounts[address] = acc
 	return acc
 }
@@ -55,32 +75,33 @@ func (s *AccountState) GetAccountReadOnly(address types.Address) (Account, bool)
 
 	acc, ok := s.accounts[address]
 	if !ok {
-		return Account{Address: address}, false
+		return Account{Address: address, Balance: big.NewInt(0)}, false
 	}
-	return *acc, true
+	return cloneAccount(*acc), true
 }
 
 func (s *AccountState) getAccountWithoutLock(address types.Address) (*Account, error) {
 	account, ok := s.accounts[address]
 	if !ok {
-		acc := &Account{Address: address, Balance: 0, Nonce: 0}
+		acc := &Account{Address: address, Balance: big.NewInt(0), Nonce: 0}
 		s.accounts[address] = acc
 		return acc, nil
 	}
-
+	if account.Balance == nil {
+		account.Balance = big.NewInt(0)
+	}
 	return account, nil
 }
 
-func (s *AccountState) GetBalance(address types.Address) (uint64, error) {
+func (s *AccountState) GetBalance(address types.Address) (*big.Int, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	account, ok := s.accounts[address]
 	if !ok {
-		return 0, ErrAccountNotFound
+		return big.NewInt(0), ErrAccountNotFound
 	}
-
-	return account.Balance, nil
+	return new(big.Int).Set(account.BalanceBig()), nil
 }
 
 func (s *AccountState) GetNonce(address types.Address) uint64 {
@@ -102,27 +123,48 @@ func (s *AccountState) IncrementNonce(address types.Address) {
 	acc.Nonce++
 }
 
-func (s *AccountState) Debit(address types.Address, amount uint64) error {
+func (s *AccountState) Debit(address types.Address, amount *big.Int) error {
+	if amount == nil || amount.Sign() <= 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	acc, _ := s.getAccountWithoutLock(address)
-	if acc.Balance < amount {
+	if acc.Balance.Cmp(amount) < 0 {
 		return ErrInsufficientBalance
 	}
-	acc.Balance -= amount
+	acc.Balance = new(big.Int).Sub(acc.Balance, amount)
 	return nil
 }
 
-func (s *AccountState) SetBalance(address types.Address, amount uint64) {
+func (s *AccountState) Credit(address types.Address, amount *big.Int) {
+	if amount == nil || amount.Sign() <= 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	acc, _ := s.getAccountWithoutLock(address)
-	acc.Balance = amount
+	acc.Balance = new(big.Int).Add(acc.Balance, amount)
 }
 
-func (s *AccountState) Transfer(from, to types.Address, amount uint64) error {
+func (s *AccountState) SetBalance(address types.Address, amount *big.Int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	acc, _ := s.getAccountWithoutLock(address)
+	if amount == nil {
+		acc.Balance = big.NewInt(0)
+	} else {
+		acc.Balance = new(big.Int).Set(amount)
+	}
+}
+
+func (s *AccountState) Transfer(from, to types.Address, amount *big.Int) error {
+	if amount == nil || amount.Sign() < 0 {
+		return errors.New("negative transfer amount")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -131,19 +173,13 @@ func (s *AccountState) Transfer(from, to types.Address, amount uint64) error {
 		return err
 	}
 
-	if fromAccount.Balance < amount {
+	if fromAccount.Balance.Cmp(amount) < 0 {
 		return ErrInsufficientBalance
 	}
 
-	fromAccount.Balance -= amount
-
-	if s.accounts[to] == nil {
-		s.accounts[to] = &Account{
-			Address: to,
-		}
-	}
-
-	s.accounts[to].Balance += amount
+	fromAccount.Balance = new(big.Int).Sub(fromAccount.Balance, amount)
+	toAccount, _ := s.getAccountWithoutLock(to)
+	toAccount.Balance = new(big.Int).Add(toAccount.Balance, amount)
 
 	return nil
 }
@@ -155,7 +191,7 @@ func (s *AccountState) Snapshot() map[types.Address]Account {
 
 	snap := make(map[types.Address]Account, len(s.accounts))
 	for addr, acc := range s.accounts {
-		snap[addr] = *acc
+		snap[addr] = cloneAccount(*acc)
 	}
 	return snap
 }
@@ -167,11 +203,11 @@ func (s *AccountState) Restore(snap map[types.Address]Account) {
 
 	s.accounts = make(map[types.Address]*Account, len(snap))
 	for addr, acc := range snap {
-		copied := acc
+		copied := cloneAccount(acc)
 		s.accounts[addr] = &copied
 	}
 }
 
 func (a *Account) String() string {
-	return fmt.Sprintf("%d", a.Balance)
+	return fmt.Sprintf("%s", a.BalanceBig().String())
 }

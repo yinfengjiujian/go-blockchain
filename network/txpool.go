@@ -32,6 +32,23 @@ func (p *TxPool) Add(tx *core.Transaction) {
 		return
 	}
 
+	// Cap pending transactions per sender and reject duplicate (sender, nonce) spam.
+	sender := tx.From()
+	if !sender.IsZero() {
+		senderCount := 0
+		for _, existing := range p.pending.Copy() {
+			if existing.From() == sender {
+				if existing.Nonce == tx.Nonce {
+					return
+				}
+				senderCount++
+			}
+		}
+		if senderCount >= 20 {
+			return
+		}
+	}
+
 	// Prune the oldest transaction from both all and pending when full.
 	if p.all.Count() >= p.maxLength {
 		if oldest := p.all.First(); oldest != nil {

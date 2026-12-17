@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strings"
 )
 
 type Hash [32]uint8
@@ -19,14 +20,28 @@ func (h Hash) IsZero() bool {
 
 func (h Hash) ToSlice() []byte {
 	b := make([]byte, 32)
-	for i := 0; i < 32; i++ {
-		b[i] = h[i]
-	}
+	copy(b, h[:])
 	return b
 }
 
 func (h Hash) String() string {
-	return hex.EncodeToString(h.ToSlice())
+	return hex.EncodeToString(h[:])
+}
+
+func (h Hash) Hex() string {
+	return "0x" + hex.EncodeToString(h[:])
+}
+
+func ParseHash(s string) (Hash, error) {
+	cleaned := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s), "0x"), "0X")
+	if len(cleaned) != 64 {
+		return Hash{}, fmt.Errorf("invalid hash length %d, expected 64 hex chars", len(cleaned))
+	}
+	b, err := hex.DecodeString(cleaned)
+	if err != nil {
+		return Hash{}, fmt.Errorf("invalid hex hash: %w", err)
+	}
+	return HashFromBytes(b)
 }
 
 // HashFromBytes converts a 32-byte slice into a Hash without panicking.

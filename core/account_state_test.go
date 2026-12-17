@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,7 +15,7 @@ func TestAccounState(t *testing.T) {
 	account := state.CreateAccount(address)
 
 	assert.Equal(t, account.Address, address)
-	assert.Equal(t, account.Balance, uint64(0))
+	assert.Equal(t, big.NewInt(0), account.BalanceBig())
 
 	fetchedAccount, err := state.GetAccount(address)
 	assert.Nil(t, err)
@@ -27,14 +28,12 @@ func TestTransferFailInsufficientBalance(t *testing.T) {
 	addressBob := crypto.GeneratePrivateKey().PublicKey().Address()
 	addressAlice := crypto.GeneratePrivateKey().PublicKey().Address()
 
-	accountBob := state.CreateAccount(addressBob)
-	accountBob.Balance = 99
-
+	state.SetBalance(addressBob, big.NewInt(99))
 	accountAlice := state.CreateAccount(addressAlice)
 
-	amount := uint64(100)
+	amount := big.NewInt(100)
 	assert.NotNil(t, state.Transfer(addressBob, addressAlice, amount))
-	assert.Equal(t, accountAlice.Balance, uint64(0))
+	assert.Equal(t, big.NewInt(0), accountAlice.BalanceBig())
 }
 
 func TestTransferSuccessEmpyToAccount(t *testing.T) {
@@ -43,13 +42,14 @@ func TestTransferSuccessEmpyToAccount(t *testing.T) {
 	addressBob := crypto.GeneratePrivateKey().PublicKey().Address()
 	addressAlice := crypto.GeneratePrivateKey().PublicKey().Address()
 
-	accountBob := state.CreateAccount(addressBob)
-	accountBob.Balance = 100
-
+	state.SetBalance(addressBob, big.NewInt(100))
 	accountAlice := state.CreateAccount(addressAlice)
 
-	amount := uint64(100)
+	amount := big.NewInt(100)
 	assert.Nil(t, state.Transfer(addressBob, addressAlice, amount))
-	assert.Equal(t, accountAlice.Balance, amount)
-	assert.Equal(t, accountBob.Balance, uint64(0))
+	assert.Equal(t, amount, accountAlice.BalanceBig())
+
+	bobBal, err := state.GetBalance(addressBob)
+	assert.Nil(t, err)
+	assert.Equal(t, big.NewInt(0), bobBal)
 }

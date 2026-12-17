@@ -2,6 +2,7 @@ package util
 
 import (
 	"crypto/rand"
+	"math/big"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ func NewRandomTransaction(size int) *core.Transaction {
 
 func NewRandomTransactionWithSignature(t *testing.T, privKey crypto.PrivateKey, size int) *core.Transaction {
 	tx := NewRandomTransaction(size)
+	tx.GasPrice = big.NewInt(0)
 	assert.Nil(t, tx.Sign(privKey))
 	return tx
 }

@@ -3,9 +3,11 @@ package core
 import (
 	"bytes"
 	"encoding/gob"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
 )
@@ -20,7 +22,8 @@ func TestNFTTransaction(t *testing.T) {
 		Type:    TxTypeCollection,
 		TxInner: collectionTx,
 	}
-	tr.Sign(privateKey)
+	require.NoError(t, tr.Sign(privateKey))
+	require.NoError(t, tr.Verify())
 	tr.hash = types.Hash{}
 
 	buf := new(bytes.Buffer)
@@ -35,12 +38,24 @@ func TestNFTTransaction(t *testing.T) {
 func TestNativeTransferTransaction(t *testing.T) {
 	fromPrivKey := crypto.GeneratePrivateKey()
 	toPrivKey := crypto.GeneratePrivateKey()
+	toAddr := toPrivKey.PublicKey().Address()
 	tx := &Transaction{
-		To:    toPrivKey.PublicKey(),
-		Value: 666,
+		To:       &toAddr,
+		Value:    big.NewInt(666),
+		GasPrice: big.NewInt(1_000_000_000),
+		GasLimit: 21000,
 	}
 
 	assert.Nil(t, tx.Sign(fromPrivKey))
+	assert.Nil(t, tx.Verify())
+	assert.Equal(t, fromPrivKey.PublicKey().Address(), tx.From())
+
+	// Decode back from Ethereum RawBytes and verify ecrecover matches sender
+	decoded, err := DecodeRawEthTransaction(tx.RawBytes)
+	require.NoError(t, err)
+	assert.Equal(t, fromPrivKey.PublicKey().Address(), decoded.From())
+	assert.Equal(t, toAddr, *decoded.To)
+	assert.Equal(t, big.NewInt(666), decoded.Value)
 }
 
 func TestSignTransaction(t *testing.T) {
@@ -52,34 +67,30 @@ func TestSignTransaction(t *testing.T) {
 	assert.Nil(t, tr.Sign(privateKey))
 	assert.Nil(t, tr.Verify())
 
-	// 修改事务的公钥
+	// Tampering FromAddr must fail signature verification
 	otherPriKey := crypto.GeneratePrivateKey()
-	tr.Form = otherPriKey.PublicKey()
-
-	// 验证应是错误的，不是nil
+	tr.FromAddr = otherPriKey.PublicKey().Address()
 	assert.NotNil(t, tr.Verify())
-
 }
 
 func TestTxEncodeDecode(t *testing.T) {
 	tx := randomTxWithSignature(t)
 	buf := &bytes.Buffer{}
-	// 给事务编码
 	assert.Nil(t, tx.Encode(NewGobTxEncoder(buf)))
 	tx.hash = types.Hash{}
 
-	// 给事务解码
 	txDecode := new(Transaction)
 	assert.Nil(t, txDecode.Decode(NewGobTxDecoder(buf)))
 
 	assert.Equal(t, tx, txDecode)
-
 }
 
 func randomTxWithSignature(t *testing.T) *Transaction {
 	privateKey := crypto.GeneratePrivateKey()
 	tx := Transaction{
-		Data: []byte("Hello duanml"),
+		Data:     []byte("Hello duanml"),
+		GasPrice: big.NewInt(0),
+		GasLimit: 50000,
 	}
 	assert.Nil(t, tx.Sign(privateKey))
 	return &tx

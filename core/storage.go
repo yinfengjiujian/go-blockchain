@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,8 +19,13 @@ var (
 	bucketBlocks        = []byte("blocks")
 	bucketHeightIndex   = []byte("height_index")
 	bucketTxIndex       = []byte("tx_index")
+	bucketAddressTxs    = []byte("address_txs")
+	bucketLogs          = []byte("logs")
 	bucketMeta          = []byte("meta")
 	bucketAccounts      = []byte("accounts")
+	bucketTokens        = []byte("tokens")
+	bucketTokenBalances = []byte("token_balances")
+	bucketAllowances    = []byte("allowances")
 	bucketCollections   = []byte("collections")
 	bucketMints         = []byte("mints")
 	bucketContractState = []byte("contract_state")
@@ -28,13 +34,34 @@ var (
 	metaGenesisHash  = []byte("genesis_hash")
 )
 
-// TxReceipt records the execution outcome of a transaction included in a block.
-type TxReceipt struct {
-	TxHash      types.Hash
+type EthLog struct {
+	Address     types.Address
+	Topics      []types.Hash
+	Data        []byte
 	BlockHeight uint32
 	BlockHash   types.Hash
-	Success     bool
-	Error       string
+	TxHash      types.Hash
+	TxIndex     uint32
+	LogIndex    uint32
+}
+
+// TxReceipt records the execution outcome and Ethereum-style logs of a transaction.
+type TxReceipt struct {
+	TxHash          types.Hash
+	TxIndex         uint32
+	BlockHeight     uint32
+	BlockHash       types.Hash
+	From            types.Address
+	To              *types.Address
+	ContractAddress *types.Address
+	Value           *big.Int
+	GasUsed         uint64
+	EffectiveGas    *big.Int
+	Success         bool
+	Error           string
+	Kind            string
+	Summary         string
+	Logs            []EthLog
 }
 
 // StoredCollection binds an NFT collection transaction to its creator public key.
@@ -48,29 +75,52 @@ type storedTxRecord struct {
 	Receipt TxReceipt
 }
 
-// PersistedChainData holds the full chain and world state loaded from disk.
-type PersistedChainData struct {
-	HasData     bool
-	GenesisHash types.Hash
-	Blocks      []*Block
-	Receipts    map[types.Hash]*TxReceipt
-	Accounts    map[types.Address]Account
-	Collections map[types.Hash]*StoredCollection
-	Mints       map[types.Hash]*MintTx
-	ContractKV  map[string][]byte
+// StateDelta holds only the state mutations produced by a single block for incremental disk commits.
+type StateDelta struct {
+	Accounts      map[types.Address]Account
+	Tokens        []TokenInfo
+	TokenBalances map[TokenBalanceKey]*big.Int
+	Allowances    map[TokenAllowanceKey]*big.Int
+	Collections   map[types.Hash]*StoredCollection
+	Mints         map[types.Hash]*MintTx
+	ContractKV    map[string][]byte
+	AddressTxs    map[types.Address][]types.Hash
+	Logs          []EthLog
 }
 
-// Storage persists blocks, transaction indices, and world state.
+func NewStateDelta() *StateDelta {
+	return &StateDelta{
+		Accounts:      make(map[types.Address]Account),
+		TokenBalances: make(map[TokenBalanceKey]*big.Int),
+		Allowances:    make(map[TokenAllowanceKey]*big.Int),
+		Collections:   make(map[types.Hash]*StoredCollection),
+		Mints:         make(map[types.Hash]*MintTx),
+		ContractKV:    make(map[string][]byte),
+		AddressTxs:    make(map[types.Address][]types.Hash),
+	}
+}
+
+// PersistedChainData holds the full chain and world state loaded from disk.
+type PersistedChainData struct {
+	HasData       bool
+	GenesisHash   types.Hash
+	Blocks        []*Block
+	Receipts      map[types.Hash]*TxReceipt
+	AddressTxs    map[types.Address][]types.Hash
+	Logs          []EthLog
+	Accounts      map[types.Address]Account
+	Tokens        map[types.Address]*TokenInfo
+	TokenBalances map[TokenBalanceKey]*big.Int
+	Allowances    map[TokenAllowanceKey]*big.Int
+	Collections   map[types.Hash]*StoredCollection
+	Mints         map[types.Hash]*MintTx
+	ContractKV    map[string][]byte
+}
+
+// Storage persists blocks, transaction indices, logs, and world state.
 type Storage interface {
 	Put(b *Block) error
-	CommitBlock(
-		b *Block,
-		receipts []TxReceipt,
-		accounts map[types.Address]Account,
-		collections map[types.Hash]*StoredCollection,
-		mints map[types.Hash]*MintTx,
-		contractKV map[string][]byte,
-	) error
+	CommitBlock(b *Block, receipts []TxReceipt, delta *StateDelta) error
 	LoadAll() (*PersistedChainData, error)
 	Close() error
 }
@@ -86,14 +136,7 @@ func (s *MemoryStore) Put(b *Block) error {
 	return nil
 }
 
-func (s *MemoryStore) CommitBlock(
-	b *Block,
-	receipts []TxReceipt,
-	accounts map[types.Address]Account,
-	collections map[types.Hash]*StoredCollection,
-	mints map[types.Hash]*MintTx,
-	contractKV map[string][]byte,
-) error {
+func (s *MemoryStore) CommitBlock(b *Block, receipts []TxReceipt, delta *StateDelta) error {
 	return nil
 }
 
@@ -105,7 +148,7 @@ func (s *MemoryStore) Close() error {
 	return nil
 }
 
-// BoltStore persists all blockchain blocks, indices, and world state into a bbolt database file.
+// BoltStore persists all blockchain blocks, indices, and world state incrementally into a bbolt database.
 type BoltStore struct {
 	db   *bolt.DB
 	path string
@@ -128,8 +171,13 @@ func NewBoltStore(dbPath string) (*BoltStore, error) {
 			bucketBlocks,
 			bucketHeightIndex,
 			bucketTxIndex,
+			bucketAddressTxs,
+			bucketLogs,
 			bucketMeta,
 			bucketAccounts,
+			bucketTokens,
+			bucketTokenBalances,
+			bucketAllowances,
 			bucketCollections,
 			bucketMints,
 			bucketContractState,
@@ -188,15 +236,8 @@ func (s *BoltStore) putBlockInTx(tx *bolt.Tx, b *Block) error {
 	return nil
 }
 
-// CommitBlock atomically writes a block, its transaction records, and the updated world state to disk.
-func (s *BoltStore) CommitBlock(
-	b *Block,
-	receipts []TxReceipt,
-	accounts map[types.Address]Account,
-	collections map[types.Hash]*StoredCollection,
-	mints map[types.Hash]*MintTx,
-	contractKV map[string][]byte,
-) error {
+// CommitBlock atomically and incrementally writes a block, its tx receipts/logs, and only dirty state entries.
+func (s *BoltStore) CommitBlock(b *Block, receipts []TxReceipt, delta *StateDelta) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		if err := s.putBlockInTx(tx, b); err != nil {
 			return err
@@ -222,85 +263,131 @@ func (s *BoltStore) CommitBlock(
 			}
 		}
 
-		// Persist full world-state buckets atomically with the block.
-		if err := replaceBucketWithMap(tx, bucketAccounts, func(bkt *bolt.Bucket) error {
-			for addr, acc := range accounts {
-				encoded, err := gobEncode(acc)
-				if err != nil {
-					return err
-				}
-				if err := bkt.Put(addr.ToSlice(), encoded); err != nil {
-					return err
-				}
-			}
+		if delta == nil {
 			return nil
-		}); err != nil {
-			return err
 		}
 
-		if err := replaceBucketWithMap(tx, bucketCollections, func(bkt *bolt.Bucket) error {
-			for h, col := range collections {
-				encoded, err := gobEncode(col)
-				if err != nil {
-					return err
-				}
-				if err := bkt.Put(h.ToSlice(), encoded); err != nil {
+		// Incrementally persist address -> tx history index
+		addrTxBkt := tx.Bucket(bucketAddressTxs)
+		for addr, hashes := range delta.AddressTxs {
+			var existing []types.Hash
+			if raw := addrTxBkt.Get(addr.ToSlice()); len(raw) > 0 {
+				if err := gobDecode(raw, &existing); err != nil {
 					return err
 				}
 			}
-			return nil
-		}); err != nil {
-			return err
+			existing = append(existing, hashes...)
+			encoded, err := gobEncode(existing)
+			if err != nil {
+				return err
+			}
+			if err := addrTxBkt.Put(addr.ToSlice(), encoded); err != nil {
+				return err
+			}
 		}
 
-		if err := replaceBucketWithMap(tx, bucketMints, func(bkt *bolt.Bucket) error {
-			for h, mint := range mints {
-				encoded, err := gobEncode(mint)
-				if err != nil {
-					return err
-				}
-				if err := bkt.Put(h.ToSlice(), encoded); err != nil {
-					return err
-				}
+		// Persist emitted logs keyed by blockHeight(4B) || logIndex(4B)
+		logsBkt := tx.Bucket(bucketLogs)
+		for _, lg := range delta.Logs {
+			var logKey [8]byte
+			binary.BigEndian.PutUint32(logKey[0:4], lg.BlockHeight)
+			binary.BigEndian.PutUint32(logKey[4:8], lg.LogIndex)
+			encoded, err := gobEncode(lg)
+			if err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			return err
+			if err := logsBkt.Put(logKey[:], encoded); err != nil {
+				return err
+			}
 		}
 
-		if err := replaceBucketWithMap(tx, bucketContractState, func(bkt *bolt.Bucket) error {
-			for k, v := range contractKV {
-				if err := bkt.Put([]byte(k), v); err != nil {
-					return err
-				}
+		accBkt := tx.Bucket(bucketAccounts)
+		for addr, acc := range delta.Accounts {
+			encoded, err := gobEncode(acc)
+			if err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			return err
+			if err := accBkt.Put(addr.ToSlice(), encoded); err != nil {
+				return err
+			}
+		}
+
+		tokBkt := tx.Bucket(bucketTokens)
+		for _, tok := range delta.Tokens {
+			encoded, err := gobEncode(tok)
+			if err != nil {
+				return err
+			}
+			if err := tokBkt.Put(tok.Address.ToSlice(), encoded); err != nil {
+				return err
+			}
+		}
+
+		tokBalBkt := tx.Bucket(bucketTokenBalances)
+		for key, bal := range delta.TokenBalances {
+			var k [40]byte
+			copy(k[0:20], key.Token[:])
+			copy(k[20:40], key.Owner[:])
+			if err := tokBalBkt.Put(k[:], bal.Bytes()); err != nil {
+				return err
+			}
+		}
+
+		allowBkt := tx.Bucket(bucketAllowances)
+		for key, amt := range delta.Allowances {
+			var k [60]byte
+			copy(k[0:20], key.Token[:])
+			copy(k[20:40], key.Owner[:])
+			copy(k[40:60], key.Spender[:])
+			if err := allowBkt.Put(k[:], amt.Bytes()); err != nil {
+				return err
+			}
+		}
+
+		colBkt := tx.Bucket(bucketCollections)
+		for h, col := range delta.Collections {
+			encoded, err := gobEncode(col)
+			if err != nil {
+				return err
+			}
+			if err := colBkt.Put(h.ToSlice(), encoded); err != nil {
+				return err
+			}
+		}
+
+		mintBkt := tx.Bucket(bucketMints)
+		for h, mint := range delta.Mints {
+			encoded, err := gobEncode(mint)
+			if err != nil {
+				return err
+			}
+			if err := mintBkt.Put(h.ToSlice(), encoded); err != nil {
+				return err
+			}
+		}
+
+		csBkt := tx.Bucket(bucketContractState)
+		for k, v := range delta.ContractKV {
+			if err := csBkt.Put([]byte(k), v); err != nil {
+				return err
+			}
 		}
 
 		return nil
 	})
 }
 
-func replaceBucketWithMap(tx *bolt.Tx, name []byte, populate func(*bolt.Bucket) error) error {
-	if err := tx.DeleteBucket(name); err != nil && err != bolt.ErrBucketNotFound {
-		return err
-	}
-	bkt, err := tx.CreateBucket(name)
-	if err != nil {
-		return err
-	}
-	return populate(bkt)
-}
-
 func (s *BoltStore) LoadAll() (*PersistedChainData, error) {
 	data := &PersistedChainData{
-		Receipts:    make(map[types.Hash]*TxReceipt),
-		Accounts:    make(map[types.Address]Account),
-		Collections: make(map[types.Hash]*StoredCollection),
-		Mints:       make(map[types.Hash]*MintTx),
-		ContractKV:  make(map[string][]byte),
+		Receipts:      make(map[types.Hash]*TxReceipt),
+		AddressTxs:    make(map[types.Address][]types.Hash),
+		Accounts:      make(map[types.Address]Account),
+		Tokens:        make(map[types.Address]*TokenInfo),
+		TokenBalances: make(map[TokenBalanceKey]*big.Int),
+		Allowances:    make(map[TokenAllowanceKey]*big.Int),
+		Collections:   make(map[types.Hash]*StoredCollection),
+		Mints:         make(map[types.Hash]*MintTx),
+		ContractKV:    make(map[string][]byte),
 	}
 
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -359,6 +446,32 @@ func (s *BoltStore) LoadAll() (*PersistedChainData, error) {
 			return err
 		}
 
+		if err := tx.Bucket(bucketAddressTxs).ForEach(func(k, v []byte) error {
+			if len(k) != 20 {
+				return nil
+			}
+			addr := types.AddressFromBytes(k)
+			var hashes []types.Hash
+			if err := gobDecode(v, &hashes); err != nil {
+				return err
+			}
+			data.AddressTxs[addr] = hashes
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		if err := tx.Bucket(bucketLogs).ForEach(func(k, v []byte) error {
+			var lg EthLog
+			if err := gobDecode(v, &lg); err != nil {
+				return err
+			}
+			data.Logs = append(data.Logs, lg)
+			return nil
+		}); err != nil {
+			return err
+		}
+
 		if err := tx.Bucket(bucketAccounts).ForEach(func(k, v []byte) error {
 			if len(k) != 20 {
 				return fmt.Errorf("invalid account key length %d", len(k))
@@ -369,6 +482,50 @@ func (s *BoltStore) LoadAll() (*PersistedChainData, error) {
 				return err
 			}
 			data.Accounts[addr] = acc
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		if err := tx.Bucket(bucketTokens).ForEach(func(k, v []byte) error {
+			if len(k) != 20 {
+				return nil
+			}
+			addr := types.AddressFromBytes(k)
+			var tok TokenInfo
+			if err := gobDecode(v, &tok); err != nil {
+				return err
+			}
+			data.Tokens[addr] = &tok
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		if err := tx.Bucket(bucketTokenBalances).ForEach(func(k, v []byte) error {
+			if len(k) != 40 {
+				return nil
+			}
+			key := TokenBalanceKey{
+				Token: types.AddressFromBytes(k[0:20]),
+				Owner: types.AddressFromBytes(k[20:40]),
+			}
+			data.TokenBalances[key] = new(big.Int).SetBytes(v)
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		if err := tx.Bucket(bucketAllowances).ForEach(func(k, v []byte) error {
+			if len(k) != 60 {
+				return nil
+			}
+			key := TokenAllowanceKey{
+				Token:   types.AddressFromBytes(k[0:20]),
+				Owner:   types.AddressFromBytes(k[20:40]),
+				Spender: types.AddressFromBytes(k[40:60]),
+			}
+			data.Allowances[key] = new(big.Int).SetBytes(v)
 			return nil
 		}); err != nil {
 			return err

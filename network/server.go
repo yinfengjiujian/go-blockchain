@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -29,26 +30,34 @@ type ServerOpts struct {
 	APIListenAddr     string
 	SeedNodes         []string
 	ID                string
+	ChainID           *big.Int
+	ChainName         string
+	NativeSymbol      string
 	Logger            log.Logger
 	ListenAddr        string
 	DataDir           string
 	Store             core.Storage
 	Genesis           *core.Block
-	GenesisAllocation map[types.Address]uint64
+	GenesisAllocation map[types.Address]*big.Int
 	Validators        []crypto.PublicKey
+	FaucetKey         *crypto.PrivateKey
 	RPCDecodeFunc     RPCDecodeFunc
 	RPCProcessor      RPCProcessor
 	BlockTime         time.Duration
+	MinGasPrice       *big.Int
+	TokenCreateFee    *big.Int
 	PrivateKey        *crypto.PrivateKey
 }
 
 type Server struct {
 	ServerOpts
-	mu           sync.RWMutex
-	blockMu      sync.Mutex
-	peerMap      map[net.Addr]*TCPPeer
-	syncTargets  map[string]uint32
-	peerCh       chan *TCPPeer
+	mu            sync.RWMutex
+	blockMu       sync.Mutex
+	peerMap       map[net.Addr]*TCPPeer
+	seedPeers     map[string]net.Addr
+	syncTargets   map[string]uint32
+	maxPeerHeight uint32
+	peerCh        chan *TCPPeer
 	peerLeaveCh  chan *TCPPeer
 	TCPTransport *TCPTransport
 	memTxpool    *TxPool
@@ -59,11 +68,28 @@ type Server struct {
 	stopOnce     sync.Once
 	txChan       chan *core.Transaction
 	apiServer    *api.ServiceAPI
+	startTime    time.Time
 }
 
 func NewService(opt ServerOpts) (*Server, error) {
 	if opt.BlockTime == time.Duration(0) {
 		opt.BlockTime = defaultBlockTime
+	}
+	if opt.ChainID == nil || opt.ChainID.Sign() <= 0 {
+		opt.ChainID = big.NewInt(13370)
+	}
+	if opt.ChainName == "" {
+		opt.ChainName = "duanBlock Testnet"
+	}
+	if opt.NativeSymbol == "" {
+		opt.NativeSymbol = "DUAN"
+	}
+	if opt.MinGasPrice == nil {
+		opt.MinGasPrice = big.NewInt(1_000_000_000) // 1 Gwei minimum
+	}
+	if opt.TokenCreateFee == nil {
+		oneCoin := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+		opt.TokenCreateFee = new(big.Int).Mul(big.NewInt(10), oneCoin) // 10 DUAN token creation fee
 	}
 
 	if opt.RPCDecodeFunc == nil {
@@ -100,6 +126,10 @@ func NewService(opt ServerOpts) (*Server, error) {
 		Store:             store,
 		Validators:        opt.Validators,
 		GenesisAllocation: opt.GenesisAllocation,
+		ChainID:           opt.ChainID,
+		BlockInterval:     opt.BlockTime,
+		MinGasPrice:       opt.MinGasPrice,
+		TokenCreateFee:    opt.TokenCreateFee,
 	})
 	if err != nil {
 		_ = store.Close()
@@ -111,10 +141,13 @@ func NewService(opt ServerOpts) (*Server, error) {
 	var serverApi *api.ServiceAPI
 	if len(opt.APIListenAddr) > 0 {
 		cfg := &api.ServerConfig{
-			Logger:     opt.Logger,
-			ListenAddr: opt.APIListenAddr,
-			NodeID:     opt.ID,
-			DataDir:    opt.DataDir,
+			Logger:       opt.Logger,
+			ListenAddr:   opt.APIListenAddr,
+			NodeID:       opt.ID,
+			ChainName:    opt.ChainName,
+			NativeSymbol: opt.NativeSymbol,
+			DataDir:      opt.DataDir,
+			FaucetKey:    opt.FaucetKey,
 		}
 		serverApi = api.NewServerAPI(*cfg, chain, txChan)
 		go func() {
@@ -122,7 +155,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 				opt.Logger.Log("msg", "HTTP API server stopped", "err", err)
 			}
 		}()
-		opt.Logger.Log("msg", "HTTP API server running", "port", opt.APIListenAddr)
+		opt.Logger.Log("msg", "HTTP/RPC API server running", "port", opt.APIListenAddr)
 	}
 
 	peerCh := make(chan *TCPPeer, 32)
@@ -132,6 +165,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 		ServerOpts:   opt,
 		TCPTransport: tr,
 		peerMap:      make(map[net.Addr]*TCPPeer),
+		seedPeers:    make(map[string]net.Addr),
 		syncTargets:  make(map[string]uint32),
 		peerCh:       peerCh,
 		peerLeaveCh:  peerLeaveCh,
@@ -142,6 +176,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 		quitChannel:  make(chan struct{}),
 		txChan:       txChan,
 		apiServer:    serverApi,
+		startTime:    time.Now(),
 	}
 
 	if s.RPCProcessor == nil {
@@ -153,7 +188,7 @@ func NewService(opt ServerOpts) (*Server, error) {
 
 // DefaultGenesisBlock creates a deterministic genesis block shared across all nodes.
 func DefaultGenesisBlock() *core.Block {
-	genesisKey := crypto.NewPrivateKeyFromSeed("duanBlock-deterministic-genesis-v1")
+	genesisKey := crypto.NewPrivateKeyFromSeed("duanBlock-deterministic-genesis-v2")
 	dataHash, _ := core.CalculateDataHash(nil)
 	header := &core.Header{
 		Version:   1,
@@ -169,34 +204,60 @@ func DefaultGenesisBlock() *core.Block {
 	return b
 }
 
+func (s *Server) dialSeed(addr string) {
+	if addr == "" || addr == s.ListenAddr {
+		return
+	}
+	s.mu.RLock()
+	existingAddr, already := s.seedPeers[addr]
+	if already {
+		if _, ok := s.peerMap[existingAddr]; ok {
+			s.mu.RUnlock()
+			return
+		}
+	}
+	s.mu.RUnlock()
+
+	go func() {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			return
+		}
+		peer := &TCPPeer{
+			conn:     conn,
+			outgoing: true,
+		}
+		s.mu.Lock()
+		s.seedPeers[addr] = conn.RemoteAddr()
+		s.mu.Unlock()
+		select {
+		case s.peerCh <- peer:
+		case <-s.quitChannel:
+			_ = conn.Close()
+		}
+	}()
+}
+
 func (s *Server) bootstrapNetwork() {
 	for _, addr := range s.SeedNodes {
-		if addr == "" || addr == s.ListenAddr {
-			continue
-		}
-		s.Logger.Log("msg", "dialing seed node", "seed", addr)
+		s.dialSeed(addr)
+	}
+}
 
-		go func(addr string) {
-			var conn net.Conn
-			var err error
-			for attempt := 0; attempt < 5; attempt++ {
-				select {
-				case <-s.quitChannel:
-					return
-				default:
-				}
-				conn, err = net.DialTimeout("tcp", addr, 2*time.Second)
-				if err == nil {
-					s.peerCh <- &TCPPeer{
-						conn:     conn,
-						outgoing: true,
-					}
-					return
-				}
-				time.Sleep(500 * time.Millisecond)
-			}
-			s.Logger.Log("msg", "could not connect to seed", "seed", addr, "err", err)
-		}(addr)
+func (s *Server) reconnectLoop() {
+	if len(s.SeedNodes) == 0 {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			s.bootstrapNetwork()
+		case <-s.quitChannel:
+			return
+		}
 	}
 }
 
@@ -210,8 +271,9 @@ func (s *Server) Start() {
 		go s.ValidatorLoop()
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	s.bootstrapNetwork()
+	go s.reconnectLoop()
 
 	s.Logger.Log("msg", "node started", "listen", s.ListenAddr, "height", s.Chain.Height())
 
@@ -239,6 +301,11 @@ needStop:
 				s.mu.Lock()
 				delete(s.peerMap, addr)
 				delete(s.syncTargets, addr.String())
+				for seed, remAddr := range s.seedPeers {
+					if remAddr == addr {
+						delete(s.seedPeers, seed)
+					}
+				}
 				s.mu.Unlock()
 				s.Logger.Log("msg", "peer disconnected", "addr", addr)
 			}
@@ -291,27 +358,62 @@ func (s *Server) Stop() {
 	})
 }
 
+func (s *Server) IsSyncing() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.syncTargets) > 0 || s.Chain.Height() < s.maxPeerHeight
+}
+
 func (s *Server) ValidatorLoop() {
-	ticker := time.NewTicker(s.BlockTime)
+	pollInterval := s.BlockTime / 4
+	if pollInterval < 100*time.Millisecond {
+		pollInterval = 100 * time.Millisecond
+	}
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	s.Logger.Log(
-		"msg", "starting validator loop",
+		"msg", "starting PoA validator loop",
 		"blockTime", s.BlockTime,
-		"validator", s.PrivateKey.PublicKey().Address(),
+		"validator", s.PrivateKey.PublicKey().Address().Hex(),
 	)
 
 	for {
 		select {
 		case <-ticker.C:
-			nextHeight := s.Chain.Height() + 1
-			if expected, hasPoA := s.Chain.ExpectedValidator(nextHeight); hasPoA {
-				if !bytes.Equal(s.PrivateKey.PublicKey(), expected) {
-					continue
-				}
+			// Give peers a brief window after startup to exchange status before producing,
+			// and never produce competing blocks while catching up to a higher peer.
+			if time.Since(s.startTime) < 2*time.Second || s.IsSyncing() {
+				continue
 			}
+
+			curHeight := s.Chain.Height()
+			prevHeader, err := s.Chain.GetHeader(curHeight)
+			if err != nil {
+				continue
+			}
+
+			nextHeight := curHeight + 1
+			offset := s.Chain.ValidatorSlotOffset(nextHeight, s.PrivateKey.PublicKey())
+			if offset < 0 {
+				continue
+			}
+
+			// Avoid genesis past-timestamp stampede at startup: reference local startTime when height==0.
+			refTime := time.Unix(0, prevHeader.Timestamp)
+			if curHeight == 0 && refTime.Before(s.startTime) {
+				refTime = s.startTime
+			}
+
+			requiredDelay := time.Duration(offset+1) * s.BlockTime
+			if time.Since(refTime) < requiredDelay {
+				continue
+			}
+
 			if err := s.createNewBlock(); err != nil {
-				s.Logger.Log("msg", "failed to create block", "err", err)
+				if err != core.ErrBlockKnown {
+					s.Logger.Log("msg", "failed to create block", "err", err)
+				}
 			}
 		case <-s.quitChannel:
 			s.Logger.Log("msg", "validator loop exiting")
@@ -419,6 +521,9 @@ func (s *Server) ProcessStatusMessage(from net.Addr, data *StatusMessage) error 
 
 	peerKey := from.String()
 	s.mu.Lock()
+	if data.CurrentHeight > s.maxPeerHeight {
+		s.maxPeerHeight = data.CurrentHeight
+	}
 	prevTarget, alreadySyncing := s.syncTargets[peerKey]
 	if data.CurrentHeight > prevTarget {
 		s.syncTargets[peerKey] = data.CurrentHeight
@@ -549,13 +654,17 @@ func (s *Server) createNewBlock() error {
 	s.blockMu.Lock()
 	defer s.blockMu.Unlock()
 
-	currentHeader, err := s.Chain.GetHeader(s.Chain.Height())
+	curHeight := s.Chain.Height()
+	currentHeader, err := s.Chain.GetHeader(curHeight)
 	if err != nil {
 		return err
 	}
 
 	candidates := s.memTxpool.Pending()
-	validTxs, dropHashes := s.Chain.FilterExecutableTxs(candidates)
+	if len(candidates) > 200 {
+		candidates = candidates[:200]
+	}
+	validTxs, dropHashes := s.Chain.FilterExecutableTxs(candidates, curHeight+1, s.PrivateKey.PublicKey().Address())
 
 	block, err := core.NewBlockFormPreHeader(currentHeader, validTxs)
 	if err != nil {

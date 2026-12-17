@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 )
 
 var ErrBlockKnown = errors.New("block already known")
@@ -22,41 +23,57 @@ func NewBlockValidator(bc *BlockChain) *BlockValidator {
 	}
 }
 
-// 区块加入前的 验证逻辑
+// ValidateBlock checks block continuity, signatures, and PoA turn / timeout-skip rules.
 func (bv *BlockValidator) ValidateBlock(b *Block) error {
-	// 不能加入高度比当前区块低  的 区块
 	if bv.bc.HasBlock(b.Height) {
-		// return fmt.Errorf("chain already contains block (%d) with hash (%s)", b.Height, b.HashBlock(BlockHasher{}))
 		return ErrBlockKnown
 	}
 
-	// 加入的区块必须是当前区块的高度 + 1 的 块，否则不行
 	if b.Height != bv.bc.Height()+1 {
 		return fmt.Errorf("block (%s) with height (%d) is too high => current height (%d)", b.HashBlock(BlockHasher{}),
 			b.Height, bv.bc.Height())
 	}
 
-	// 获取当前加入区块的Header
 	prevHeader, err := bv.bc.GetHeader(b.Height - 1)
 	if err != nil {
 		return err
 	}
-	// 对Header进行Hash  并且比较hash
 	hash := BlockHasher{}.Hash(prevHeader)
 	if hash != b.PrevBlockHash {
 		return fmt.Errorf("the hash of the previous block (%s) is invalid", b.PrevBlockHash)
 	}
 
-	// 如果区块验证不通过，那么不能加入
 	if err := b.Verify(); err != nil {
 		return err
 	}
 
-	// PoA round-robin validator check when a validator set is configured.
-	if expected, ok := bv.bc.ExpectedValidator(b.Height); ok {
-		if !bytes.Equal(b.Validator, expected) {
-			return fmt.Errorf("unexpected validator (%s) for height %d, expected (%s)",
-				b.Validator.Address(), b.Height, expected.Address())
+	validators := bv.bc.Validators()
+	if len(validators) > 0 {
+		primaryIdx := int(b.Height) % len(validators)
+		foundOffset := -1
+		for offset := 0; offset < len(validators); offset++ {
+			cand := validators[(primaryIdx+offset)%len(validators)]
+			if bytes.Equal(b.Validator, cand) {
+				foundOffset = offset
+				break
+			}
+		}
+		if foundOffset < 0 {
+			return fmt.Errorf("validator (%s) is not in PoA validator set", b.Validator.Address().Hex())
+		}
+
+		if foundOffset > 0 {
+			// Backup validators may step in only after primary slot timeout has elapsed.
+			blockInterval := bv.bc.BlockInterval()
+			if blockInterval <= 0 {
+				blockInterval = 2 * time.Second
+			}
+			requiredDelay := time.Duration(foundOffset+1) * blockInterval
+			elapsed := time.Duration(b.Timestamp - prevHeader.Timestamp)
+			if elapsed < requiredDelay {
+				return fmt.Errorf("out-of-turn validator (%s) at offset %d too early: elapsed=%s < required=%s",
+					b.Validator.Address().Hex(), foundOffset, elapsed, requiredDelay)
+			}
 		}
 	}
 

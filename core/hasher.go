@@ -2,9 +2,9 @@ package core
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 
+	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
@@ -16,19 +16,32 @@ type BlockHasher struct {
 }
 
 func (blockHasher BlockHasher) Hash(b *Header) types.Hash {
-	h := sha256.Sum256(b.Bytes())
-	return types.Hash(h)
+	return crypto.Keccak256(b.Bytes())
 }
 
 type TxHasher struct{}
 
 func (TxHasher) Hash(tx *Transaction) types.Hash {
+	if len(tx.RawBytes) > 0 {
+		return crypto.Keccak256(tx.RawBytes)
+	}
+
 	buf := &bytes.Buffer{}
 	buf.WriteByte(byte(tx.Type))
-	_ = binary.Write(buf, binary.BigEndian, tx.Value)
-	_ = binary.Write(buf, binary.BigEndian, uint64(tx.Nonce))
+	writeLenBytes(buf, tx.ValueBig().Bytes())
+	_ = binary.Write(buf, binary.BigEndian, tx.Nonce)
+	if tx.GasPrice != nil {
+		writeLenBytes(buf, tx.GasPrice.Bytes())
+	} else {
+		writeLenBytes(buf, nil)
+	}
+	_ = binary.Write(buf, binary.BigEndian, tx.GasLimit)
 	writeLenBytes(buf, tx.Form)
-	writeLenBytes(buf, tx.To)
+	if tx.To != nil {
+		writeLenBytes(buf, tx.To.ToSlice())
+	} else {
+		writeLenBytes(buf, nil)
+	}
 	writeLenBytes(buf, tx.Data)
 
 	switch inner := tx.TxInner.(type) {
@@ -68,7 +81,7 @@ func (TxHasher) Hash(tx *Transaction) types.Hash {
 		buf.WriteByte(0xff)
 	}
 
-	return types.Hash(sha256.Sum256(buf.Bytes()))
+	return crypto.Keccak256(buf.Bytes())
 }
 
 func writeLenBytes(buf *bytes.Buffer, b []byte) {

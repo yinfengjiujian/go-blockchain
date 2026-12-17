@@ -1,0 +1,6 @@
+# Local testnet runtime, keys, tunnel credentials, and chain databases (NEVER commit)
+testnet/
+data/
+dist/
+.DS_Store
+*.png

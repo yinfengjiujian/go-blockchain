@@ -1,12 +1,13 @@
 package main
 
 import (
-	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,66 +21,199 @@ import (
 	"github.com/yinfengjiujian/blockChain/crypto"
 	"github.com/yinfengjiujian/blockChain/network"
 	"github.com/yinfengjiujian/blockChain/types"
-	"github.com/yinfengjiujian/blockChain/util"
 )
 
 func main() {
-	mode := flag.String("mode", "demo", "run mode: demo (4-node cluster), node (single node), or send-tx (submit & track a tx)")
-	nodeID := flag.String("id", "node-0", "node ID")
+	mode := flag.String("mode", "demo", "run mode: demo (4-node cluster), init (generate genesis & keys), node (single node), or send-tx")
+	nodeID := flag.String("id", "node0", "node ID")
 	listenAddr := flag.String("listen", ":3000", "P2P TCP listen address")
-	apiAddr := flag.String("api", ":9991", "HTTP API listen address")
+	apiAddr := flag.String("api", ":9991", "HTTP / Ethereum JSON-RPC / Explorer UI listen address")
 	seedsFlag := flag.String("seeds", "", "comma-separated seed node addresses")
 	dataDir := flag.String("datadir", "./data", "root data directory for bbolt persistence")
-	validatorIdx := flag.Int("validator-index", -1, "PoA validator index (0, 1, 2) or -1 for non-validator")
+	genesisPath := flag.String("genesis", "", "path to genesis.json (optional in demo/node)")
+	keyFile := flag.String("keyfile", "", "path to validator keyfile.json")
+	faucetKeyFile := flag.String("faucet-key", "", "path to faucet keyfile.json")
+	validatorIdx := flag.Int("validator-index", -1, "demo validator index (0, 1, 2) when --keyfile is omitted")
+	validatorCount := flag.Int("validators", 3, "number of validator keyfiles to generate in init mode")
 	blockTime := flag.Duration("block-time", 2*time.Second, "PoA block interval")
 	apiURL := flag.String("api-url", "http://localhost:9991", "target node HTTP API base URL for send-tx mode")
-	amount := flag.Uint64("amount", 50, "transfer amount for send-tx mode")
+	amount := flag.Float64("amount", 5, "transfer amount in DUAN for send-tx mode")
 	flag.Parse()
 
-	valKeys, valPubs := defaultPoAValidators()
-	senderKey, receiverKey, nftOwnerKey, genesisAlloc := defaultDemoAccounts()
-	genesis := network.DefaultGenesisBlock()
-
-	if *mode == "send-tx" {
-		if err := runSendTx(strings.TrimRight(*apiURL, "/"), senderKey, receiverKey.PublicKey(), *amount); err != nil {
+	switch *mode {
+	case "init":
+		if err := runInit(*dataDir, *validatorCount, *blockTime); err != nil {
 			log.Fatal(err)
 		}
-		return
+	case "send-tx":
+		senderKey, receiverKey, faucetKey, _ := defaultDemoKeysAndAlloc()
+		_ = faucetKey
+		if err := runSendTx(strings.TrimRight(*apiURL, "/"), senderKey, receiverKey.PublicKey().Address(), *amount); err != nil {
+			log.Fatal(err)
+		}
+	case "node":
+		runSingleNode(*nodeID, *listenAddr, *apiAddr, *seedsFlag, *dataDir, *genesisPath, *keyFile, *faucetKeyFile, *validatorIdx, *blockTime)
+	default:
+		runDemo(*dataDir, *blockTime)
+	}
+}
+
+func runInit(dataRoot string, count int, blockTime time.Duration) error {
+	if count < 1 {
+		count = 1
+	}
+	keysDir := filepath.Join(dataRoot, "keys")
+	valPubs := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		kf := filepath.Join(keysDir, fmt.Sprintf("validator-%d.json", i))
+		pk, err := crypto.LoadOrCreateKeyFile(kf)
+		if err != nil {
+			return err
+		}
+		valPubs = append(valPubs, pk.PublicKey().String())
+		fmt.Printf("Validator %d keyfile: %s (address=%s)\n", i, kf, pk.PublicKey().Address().Hex())
 	}
 
-	if *mode == "node" {
-		var pk *crypto.PrivateKey
-		if *validatorIdx >= 0 && *validatorIdx < len(valKeys) {
-			k := valKeys[*validatorIdx]
-			pk = &k
+	faucetPath := filepath.Join(keysDir, "faucet.json")
+	faucetKey, err := crypto.LoadOrCreateKeyFile(faucetPath)
+	if err != nil {
+		return err
+	}
+	faucetAlloc := new(big.Int).Mul(big.NewInt(1_000_000), ethDecimals18())
+
+	tokenCreateFee := new(big.Int).Mul(big.NewInt(10), ethDecimals18())
+	cfg := &core.GenesisConfig{
+		ChainID:        13370,
+		ChainName:      "duanBlock Testnet",
+		NativeSymbol:   "DUAN",
+		BlockTimeMs:    blockTime.Milliseconds(),
+		MinGasPriceWei: "1000000000",
+		TokenCreateFee: tokenCreateFee.String(),
+		Timestamp:      1700000000000000000,
+		Validators:     valPubs,
+		Alloc: map[string]string{
+			faucetKey.PublicKey().Address().Hex(): faucetAlloc.String(),
+		},
+	}
+
+	genesisFile := filepath.Join(dataRoot, "genesis.json")
+	if err := core.SaveGenesisConfig(genesisFile, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Faucet keyfile   : %s (address=%s, balance=1000000 DUAN)\n", faucetPath, faucetKey.PublicKey().Address().Hex())
+	fmt.Printf("Genesis config   : %s\n", genesisFile)
+	return nil
+}
+
+func runSingleNode(
+	nodeID, listenAddr, apiAddr, seedsFlag, dataRoot, genesisPath, keyFile, faucetKeyFile string,
+	validatorIdx int,
+	blockTime time.Duration,
+) {
+	var (
+		valPubs        []crypto.PublicKey
+		alloc          map[types.Address]*big.Int
+		genesis        *core.Block
+		chainID        = big.NewInt(13370)
+		chainName      = "duanBlock Testnet"
+		symbol         = "DUAN"
+		minGasPrice    *big.Int
+		tokenCreateFee *big.Int
+		pk             *crypto.PrivateKey
+		faucetPK       *crypto.PrivateKey
+	)
+
+	if genesisPath != "" {
+		cfg, err := core.LoadGenesisConfig(genesisPath)
+		if err != nil {
+			log.Fatalf("load genesis %s: %v", genesisPath, err)
 		}
-		var seeds []string
-		for _, s := range strings.Split(*seedsFlag, ",") {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				seeds = append(seeds, trimmed)
+		valPubs, err = cfg.ParseValidators()
+		if err != nil {
+			log.Fatal(err)
+		}
+		alloc, err = cfg.ParseAlloc()
+		if err != nil {
+			log.Fatal(err)
+		}
+		genesis = cfg.BuildGenesisBlock()
+		if cfg.ChainID > 0 {
+			chainID = new(big.Int).SetUint64(cfg.ChainID)
+		}
+		if cfg.ChainName != "" {
+			chainName = cfg.ChainName
+		}
+		if cfg.NativeSymbol != "" {
+			symbol = cfg.NativeSymbol
+		}
+		if cfg.BlockTimeMs > 0 {
+			blockTime = time.Duration(cfg.BlockTimeMs) * time.Millisecond
+		}
+		if cfg.MinGasPriceWei != "" {
+			if v, ok := new(big.Int).SetString(cfg.MinGasPriceWei, 10); ok {
+				minGasPrice = v
 			}
 		}
-
-		srv := makeServer(network.ServerOpts{
-			ID:                *nodeID,
-			PrivateKey:        pk,
-			ListenAddr:        *listenAddr,
-			SeedNodes:         seeds,
-			APIListenAddr:     *apiAddr,
-			DataDir:           filepath.Join(*dataDir, *nodeID),
-			Genesis:           genesis,
-			GenesisAllocation: genesisAlloc,
-			Validators:        valPubs,
-			BlockTime:         *blockTime,
-		})
-		go srv.Start()
-
-		waitForSignal()
-		srv.Stop()
-		return
+		if cfg.TokenCreateFee != "" {
+			if v, ok := new(big.Int).SetString(cfg.TokenCreateFee, 10); ok {
+				tokenCreateFee = v
+			}
+		}
+	} else {
+		valKeys, pubs := defaultPoAValidators()
+		valPubs = pubs
+		_, _, _, alloc = defaultDemoKeysAndAlloc()
+		genesis = network.DefaultGenesisBlock()
+		if validatorIdx >= 0 && validatorIdx < len(valKeys) {
+			k := valKeys[validatorIdx]
+			pk = &k
+		}
 	}
 
-	runDemo(valKeys, valPubs, senderKey, receiverKey, nftOwnerKey, genesis, genesisAlloc, *dataDir, *blockTime)
+	if keyFile != "" {
+		loaded, err := crypto.LoadOrCreateKeyFile(keyFile)
+		if err != nil {
+			log.Fatalf("load keyfile %s: %v", keyFile, err)
+		}
+		pk = &loaded
+	}
+	if faucetKeyFile != "" {
+		loaded, err := crypto.LoadOrCreateKeyFile(faucetKeyFile)
+		if err != nil {
+			log.Fatalf("load faucet key %s: %v", faucetKeyFile, err)
+		}
+		faucetPK = &loaded
+	}
+
+	var seeds []string
+	for _, s := range strings.Split(seedsFlag, ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			seeds = append(seeds, trimmed)
+		}
+	}
+
+	srv := makeServer(network.ServerOpts{
+		ID:                nodeID,
+		ChainID:           chainID,
+		ChainName:         chainName,
+		NativeSymbol:      symbol,
+		PrivateKey:        pk,
+		FaucetKey:         faucetPK,
+		ListenAddr:        listenAddr,
+		SeedNodes:         seeds,
+		APIListenAddr:     apiAddr,
+		DataDir:           filepath.Join(dataRoot, nodeID),
+		Genesis:           genesis,
+		GenesisAllocation: alloc,
+		Validators:        valPubs,
+		BlockTime:         blockTime,
+		MinGasPrice:       minGasPrice,
+		TokenCreateFee:    tokenCreateFee,
+	})
+	go srv.Start()
+
+	waitForSignal()
+	srv.Stop()
 }
 
 func defaultPoAValidators() ([]crypto.PrivateKey, []crypto.PublicKey) {
@@ -95,62 +229,76 @@ func defaultPoAValidators() ([]crypto.PrivateKey, []crypto.PublicKey) {
 	return keys, pubs
 }
 
-func defaultDemoAccounts() (sender, receiver, nftOwner crypto.PrivateKey, alloc map[types.Address]uint64) {
+func ethDecimals18() *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+}
+
+func defaultDemoKeysAndAlloc() (sender, receiver, faucet crypto.PrivateKey, alloc map[types.Address]*big.Int) {
 	sender = crypto.NewPrivateKeyFromSeed("duanBlock-demo-sender")
 	receiver = crypto.NewPrivateKeyFromSeed("duanBlock-demo-receiver")
-	nftOwner = crypto.NewPrivateKeyFromSeed("duanBlock-demo-nft-owner")
+	faucet = crypto.NewPrivateKeyFromSeed("duanBlock-demo-faucet")
 
-	alloc = map[types.Address]uint64{
-		sender.PublicKey().Address():   10000,
-		nftOwner.PublicKey().Address(): 10000,
+	oneCoin := ethDecimals18()
+	alloc = map[types.Address]*big.Int{
+		sender.PublicKey().Address(): new(big.Int).Mul(big.NewInt(10_000), oneCoin),
+		faucet.PublicKey().Address(): new(big.Int).Mul(big.NewInt(1_000_000), oneCoin),
 	}
 	return
 }
 
-func runDemo(
-	valKeys []crypto.PrivateKey,
-	valPubs []crypto.PublicKey,
-	senderKey, receiverKey, nftOwnerKey crypto.PrivateKey,
-	genesis *core.Block,
-	genesisAlloc map[types.Address]uint64,
-	dataRoot string,
-	blockTime time.Duration,
-) {
+func runDemo(dataRoot string, blockTime time.Duration) {
+	valKeys, valPubs := defaultPoAValidators()
+	senderKey, receiverKey, faucetKey, alloc := defaultDemoKeysAndAlloc()
+	genesis := network.DefaultGenesisBlock()
+	chainID := big.NewInt(13370)
+
 	v0, v1, v2 := valKeys[0], valKeys[1], valKeys[2]
 
 	node0 := makeServer(network.ServerOpts{
 		ID:                "NODE_0_VALIDATOR",
+		ChainID:           chainID,
+		ChainName:         "duanBlock Testnet",
+		NativeSymbol:      "DUAN",
 		PrivateKey:        &v0,
+		FaucetKey:         &faucetKey,
 		ListenAddr:        ":3000",
 		SeedNodes:         []string{":3001"},
 		APIListenAddr:     ":9991",
 		DataDir:           filepath.Join(dataRoot, "node0"),
 		Genesis:           genesis,
-		GenesisAllocation: genesisAlloc,
+		GenesisAllocation: alloc,
 		Validators:        valPubs,
 		BlockTime:         blockTime,
 	})
 	node1 := makeServer(network.ServerOpts{
 		ID:                "NODE_1_VALIDATOR",
+		ChainID:           chainID,
+		ChainName:         "duanBlock Testnet",
+		NativeSymbol:      "DUAN",
 		PrivateKey:        &v1,
+		FaucetKey:         &faucetKey,
 		ListenAddr:        ":3001",
 		SeedNodes:         []string{":3002"},
 		APIListenAddr:     ":9992",
 		DataDir:           filepath.Join(dataRoot, "node1"),
 		Genesis:           genesis,
-		GenesisAllocation: genesisAlloc,
+		GenesisAllocation: alloc,
 		Validators:        valPubs,
 		BlockTime:         blockTime,
 	})
 	node2 := makeServer(network.ServerOpts{
 		ID:                "NODE_2_VALIDATOR",
+		ChainID:           chainID,
+		ChainName:         "duanBlock Testnet",
+		NativeSymbol:      "DUAN",
 		PrivateKey:        &v2,
+		FaucetKey:         &faucetKey,
 		ListenAddr:        ":3002",
 		SeedNodes:         []string{":3000"},
 		APIListenAddr:     ":9993",
 		DataDir:           filepath.Join(dataRoot, "node2"),
 		Genesis:           genesis,
-		GenesisAllocation: genesisAlloc,
+		GenesisAllocation: alloc,
 		Validators:        valPubs,
 		BlockTime:         blockTime,
 	})
@@ -164,17 +312,20 @@ func runDemo(
 		node3   *network.Server
 	)
 	go func() {
-		time.Sleep(8 * time.Second)
-		fmt.Println("\n[DEMO] Starting late-joining follower NODE_3_SYNC (:3003, API :9994) to demonstrate block sync...")
+		time.Sleep(6 * time.Second)
 		srv := makeServer(network.ServerOpts{
 			ID:                "NODE_3_SYNC",
-			PrivateKey:        nil, // follower node: syncs blocks without producing
+			ChainID:           chainID,
+			ChainName:         "duanBlock Testnet",
+			NativeSymbol:      "DUAN",
+			PrivateKey:        nil,
+			FaucetKey:         &faucetKey,
 			ListenAddr:        ":3003",
 			SeedNodes:         []string{":3001"},
 			APIListenAddr:     ":9994",
 			DataDir:           filepath.Join(dataRoot, "node3"),
 			Genesis:           genesis,
-			GenesisAllocation: genesisAlloc,
+			GenesisAllocation: alloc,
 			Validators:        valPubs,
 			BlockTime:         blockTime,
 		})
@@ -188,51 +339,54 @@ func runDemo(
 
 	senderAddr := senderKey.PublicKey().Address()
 	receiverAddr := receiverKey.PublicKey().Address()
-	nftOwnerAddr := nftOwnerKey.PublicKey().Address()
 
 	fmt.Println("============================================================")
-	fmt.Println("duanBlock PoA + Disk Persistence Demo Running")
-	fmt.Printf("  Data dir        : %s\n", dataRoot)
-	fmt.Printf("  Sender account  : %s\n", senderAddr)
-	fmt.Printf("  Receiver account: %s\n", receiverAddr)
-	fmt.Printf("  NFT Owner       : %s\n", nftOwnerAddr)
-	fmt.Println("  HTTP APIs:")
-	fmt.Println("    Node 0 Status : http://localhost:9991/status")
-	fmt.Println("    Node 3 Status : http://localhost:9994/status (after 8s sync)")
-	fmt.Printf("    Sender Account: http://localhost:9991/account/%s\n", senderAddr)
-	fmt.Println("    Block Query   : http://localhost:9991/block/1")
+	fmt.Println("duanBlock Testnet (MetaMask Compatible + ERC-20 + Explorer)")
+	fmt.Printf("  ChainID         : %s (0x%x)\n", chainID.String(), chainID.Uint64())
+	fmt.Printf("  Web UI & RPC    : http://localhost:9991\n")
+	fmt.Printf("  TokenFactory    : %s\n", core.TokenFactoryAddress.Hex())
+	fmt.Printf("  Faucet Address  : %s\n", faucetKey.PublicKey().Address().Hex())
+	fmt.Printf("  Demo Sender     : %s\n", senderAddr.Hex())
+	fmt.Printf("  Demo Receiver   : %s\n", receiverAddr.Hex())
 	fmt.Println("============================================================")
 
-	// Query current persisted nonces so restarts continue seamlessly on top of disk state.
-	senderNonce := node0.Chain.AccountState.GetNonce(senderAddr)
-	nftNonce := node0.Chain.AccountState.GetNonce(nftOwnerAddr)
-
-	if txHash, err := sendTransferTransaction(senderKey, receiverKey.PublicKey(), 200, int64(senderNonce)); err != nil {
-		log.Printf("transfer tx failed: %v", err)
-	} else {
-		fmt.Printf("[DEMO] Submitted transfer tx: %s (nonce=%d, amount=200)\n", txHash, senderNonce)
-	}
-
-	colHash, err := createCollectionTx(nftOwnerKey, int64(nftNonce))
-	if err != nil {
-		log.Printf("create collection tx failed: %v", err)
-	} else {
-		fmt.Printf("[DEMO] Submitted NFT collection tx: %s (nonce=%d)\n", colHash, nftNonce)
-		nftNonce++
-
-		go func(startNonce uint64) {
-			// Wait a block so the collection is committed before minting against it.
-			time.Sleep(blockTime + 500*time.Millisecond)
-			for i := 0; i < 3; i++ {
-				mintHash, err := nftMinter(nftOwnerKey, colHash, int64(startNonce+uint64(i)))
-				if err != nil {
-					log.Printf("mint tx failed: %v", err)
-					continue
-				}
-				fmt.Printf("[DEMO] Submitted NFT mint tx #%d: %s (nonce=%d)\n", i+1, mintHash, startNonce+uint64(i))
-				time.Sleep(blockTime)
+	// Seed initial demo transactions once when demo sender hasn't transacted yet.
+	if node0.Chain.AccountState.GetNonce(senderAddr) == 0 {
+		nonce := uint64(0)
+		// 1. Native DUAN transfer (5 DUAN)
+		val5 := new(big.Int).Mul(big.NewInt(5), ethDecimals18())
+		tx1 := &core.Transaction{
+			ChainID:  chainID,
+			Nonce:    nonce,
+			GasPrice: big.NewInt(1_000_000_000),
+			GasLimit: 21_000,
+			To:       &receiverAddr,
+			Value:    val5,
+		}
+		if err := tx1.SignEIP155(chainID, senderKey); err == nil {
+			if h, err := submitRawEthTx("http://localhost:9991", tx1.RawBytes); err == nil {
+				fmt.Printf("[DEMO] Submitted initial DUAN transfer: %s\n", h)
 			}
-		}(nftNonce)
+		}
+
+		// 2. Create a sample ERC-20 token (DemoCoin / DMC)
+		supply := new(big.Int).Mul(big.NewInt(1_000_000), ethDecimals18())
+		factoryAddr := core.TokenFactoryAddress
+		tx2 := &core.Transaction{
+			ChainID:  chainID,
+			Nonce:    nonce + 1,
+			GasPrice: big.NewInt(1_000_000_000),
+			GasLimit: 150_000,
+			To:       &factoryAddr,
+			Value:    big.NewInt(0),
+			Data:     core.EncodeCreateTokenCalldata("DemoCoin", "DMC", 18, supply),
+		}
+		if err := tx2.SignEIP155(chainID, senderKey); err == nil {
+			if h, err := submitRawEthTx("http://localhost:9991", tx2.RawBytes); err == nil {
+				tokAddr := core.ComputeContractAddress(senderAddr, nonce+1)
+				fmt.Printf("[DEMO] Submitted initial CreateToken (DMC @ %s): %s\n", tokAddr.Hex(), h)
+			}
+		}
 	}
 
 	waitForSignal()
@@ -262,32 +416,37 @@ func makeServer(opt network.ServerOpts) *network.Server {
 	return service
 }
 
-func submitTxToURL(apiURL string, tx *core.Transaction) (types.Hash, error) {
-	buf := &bytes.Buffer{}
-	if err := tx.Encode(core.NewGobTxEncoder(buf)); err != nil {
-		return types.Hash{}, err
-	}
-
-	resp, err := http.Post(apiURL+"/submit/tx", "application/octet-stream", buf)
+func submitRawEthTx(apiURL string, rawBytes []byte) (string, error) {
+	reqBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "eth_sendRawTransaction",
+		"params":  []string{"0x" + hex.EncodeToString(rawBytes)},
+	})
+	resp, err := http.Post(apiURL+"/", "application/json", strings.NewReader(string(reqBody)))
 	if err != nil {
-		return types.Hash{}, err
+		return "", err
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return types.Hash{}, fmt.Errorf("submit tx HTTP %d: %s", resp.StatusCode, string(body))
+	var rpcResp struct {
+		Result string `json:"result"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
 	}
-	return tx.Hash(core.TxHasher{}), nil
+	if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+		return "", err
+	}
+	if rpcResp.Error != nil {
+		return "", fmt.Errorf("rpc error: %s", rpcResp.Error.Message)
+	}
+	return rpcResp.Result, nil
 }
 
-func submitTxOverHTTP(tx *core.Transaction) (types.Hash, error) {
-	return submitTxToURL("http://localhost:9991", tx)
-}
-
-func runSendTx(apiURL string, senderKey crypto.PrivateKey, toPub crypto.PublicKey, amount uint64) error {
-	senderAddr := senderKey.PublicKey().Address().String()
-	resp, err := http.Get(fmt.Sprintf("%s/account/%s", apiURL, senderAddr))
+func runSendTx(apiURL string, senderKey crypto.PrivateKey, toAddr types.Address, amountDUAN float64) error {
+	senderAddr := senderKey.PublicKey().Address()
+	resp, err := http.Get(fmt.Sprintf("%s/account/%s", apiURL, senderAddr.Hex()))
 	if err != nil {
 		return fmt.Errorf("query sender account: %w", err)
 	}
@@ -298,30 +457,35 @@ func runSendTx(apiURL string, senderKey crypto.PrivateKey, toPub crypto.PublicKe
 	}
 
 	var acc struct {
-		Address string `json:"address"`
-		Balance uint64 `json:"balance"`
-		Nonce   uint64 `json:"nonce"`
+		Address          string `json:"address"`
+		BalanceFormatted string `json:"balanceFormatted"`
+		Nonce            uint64 `json:"nonce"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&acc); err != nil {
-		return fmt.Errorf("decode account response: %w", err)
-	}
-
-	fmt.Printf("Sender: %s (balance=%d, nextNonce=%d)\n", acc.Address, acc.Balance, acc.Nonce)
-
-	tx := core.NewTransaction(nil)
-	tx.To = toPub
-	tx.Value = amount
-	tx.Nonce = int64(acc.Nonce)
-	if err := tx.Sign(senderKey); err != nil {
 		return err
 	}
 
-	txHash, err := submitTxToURL(apiURL, tx)
+	weiFloat := new(big.Float).Mul(big.NewFloat(amountDUAN), new(big.Float).SetInt(ethDecimals18()))
+	weiVal, _ := weiFloat.Int(nil)
+
+	chainID := big.NewInt(13370)
+	tx := &core.Transaction{
+		ChainID:  chainID,
+		Nonce:    acc.Nonce,
+		GasPrice: big.NewInt(1_000_000_000),
+		GasLimit: 21_000,
+		To:       &toAddr,
+		Value:    weiVal,
+	}
+	if err := tx.SignEIP155(chainID, senderKey); err != nil {
+		return err
+	}
+
+	txHash, err := submitRawEthTx(apiURL, tx.RawBytes)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Submitted tx: %s (amount=%d, to=%s)\n", txHash, amount, toPub.Address())
-	fmt.Println("Waiting for block inclusion...")
+	fmt.Printf("Submitted EIP-155 tx: %s (amount=%g DUAN, nonce=%d)\n", txHash, amountDUAN, acc.Nonce)
 
 	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
@@ -331,87 +495,18 @@ func runSendTx(apiURL string, senderKey crypto.PrivateKey, toPub crypto.PublicKe
 			txResp.Body.Close()
 			if txResp.StatusCode == http.StatusOK {
 				var detail struct {
-					Hash    string          `json:"hash"`
-					Receipt *core.TxReceipt `json:"receipt"`
+					BlockHeight uint32 `json:"blockHeight"`
+					BlockHash   string `json:"blockHash"`
+					Success     bool   `json:"success"`
+					Summary     string `json:"summary"`
 				}
-				if err := json.Unmarshal(body, &detail); err == nil && detail.Receipt != nil {
-					fmt.Printf("Confirmed! blockHeight=%d blockHash=%s success=%v\n",
-						detail.Receipt.BlockHeight, detail.Receipt.BlockHash, detail.Receipt.Success)
-					fmt.Println("\nCheck this block & tx across all nodes:")
-					for _, port := range []int{9991, 9992, 9993, 9994, 9995, 9996} {
-						fmt.Printf("  curl -s http://localhost:%d/block/%d\n", port, detail.Receipt.BlockHeight)
-					}
-					fmt.Printf("  curl -s %s/tx/%s\n", apiURL, txHash)
+				if err := json.Unmarshal(body, &detail); err == nil && detail.BlockHash != "" {
+					fmt.Printf("Confirmed! blockHeight=%d success=%v summary=%s\n", detail.BlockHeight, detail.Success, detail.Summary)
 					return nil
 				}
 			}
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-
 	return fmt.Errorf("timed out waiting for tx %s confirmation", txHash)
-}
-
-func sendTransferTransaction(privKey crypto.PrivateKey, toPub crypto.PublicKey, value uint64, nonce int64) (types.Hash, error) {
-	tx := core.NewTransaction(nil)
-	tx.To = toPub
-	tx.Value = value
-	tx.Nonce = nonce
-
-	if err := tx.Sign(privKey); err != nil {
-		return types.Hash{}, err
-	}
-	return submitTxOverHTTP(tx)
-}
-
-func createCollectionTx(privKey crypto.PrivateKey, nonce int64) (types.Hash, error) {
-	constraint := contract()
-	tx := core.NewTransaction(constraint)
-	tx.Type = core.TxTypeCollection
-	tx.Nonce = nonce
-	tx.TxInner = core.CollectionTx{
-		Fee:      200,
-		MetaData: []byte("chicken and egg collection!"),
-	}
-	if err := tx.Sign(privKey); err != nil {
-		return types.Hash{}, err
-	}
-	return submitTxOverHTTP(tx)
-}
-
-func nftMinter(privKey crypto.PrivateKey, collection types.Hash, nonce int64) (types.Hash, error) {
-	metaData := map[string]any{
-		"power":  8,
-		"health": 100,
-		"color":  "green",
-		"rare":   "yes",
-	}
-
-	metaBuf := new(bytes.Buffer)
-	if err := json.NewEncoder(metaBuf).Encode(metaData); err != nil {
-		return types.Hash{}, err
-	}
-
-	constraint := contract()
-	tx := core.NewTransaction(constraint)
-	tx.Type = core.TxTypeMint
-	tx.Nonce = nonce
-	tx.TxInner = core.MintTx{
-		Fee:             200,
-		NFT:             util.RandomHash(),
-		MetaData:        metaBuf.Bytes(),
-		Collection:      collection,
-		CollectionOwner: privKey.PublicKey(),
-	}
-	if err := tx.Sign(privKey); err != nil {
-		return types.Hash{}, err
-	}
-	return submitTxOverHTTP(tx)
-}
-
-func contract() []byte {
-	data := []byte{0x02, 0x0a, 0x03, 0x0a, 0x0b, 0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0x0f}
-	pushFOO := []byte{0x4f, 0x0c, 0x4f, 0x0c, 0x46, 0x0c, 0x03, 0x0a, 0x0d, 0xae}
-	data = append(data, pushFOO...)
-	return data
 }

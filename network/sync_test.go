@@ -135,10 +135,10 @@ func TestPoAClusterBlockProductionSyncAndTimeoutSkip(t *testing.T) {
 		return err2 == nil && b2.Cmp(transferVal) == 0 && s2.Chain.Height() >= 4
 	}, 6*time.Second, 100*time.Millisecond)
 
-	savedHeight := s2.Chain.Height()
 	s0.Stop()
 	s1.Stop()
 	s2.Stop()
+	savedHeight := s2.Chain.Height()
 
 	s2Restarted, err := NewService(ServerOpts{
 		ID:         "sync2",

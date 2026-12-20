@@ -15,33 +15,39 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
+// jsonRPCRequest 表示标准 JSON-RPC 2.0 请求报文结构。
 type jsonRPCRequest struct {
-	JSONRPC string            `json:"jsonrpc"`
-	ID      json.RawMessage   `json:"id"`
-	Method  string            `json:"method"`
-	Params  []json.RawMessage `json:"params"`
+	JSONRPC string            `json:"jsonrpc"` // 协议版本（通常为 "2.0"）
+	ID      json.RawMessage   `json:"id"`      // 请求关联 ID（原样透传回响应）
+	Method  string            `json:"method"`  // 调用的以太坊 RPC 方法名
+	Params  []json.RawMessage `json:"params"`  // 原始 JSON 参数数组
 }
 
+// jsonRPCError 表示 JSON-RPC 2.0 标准错误对象。
 type jsonRPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int    `json:"code"`    // 标准错误码（如 -32700 解析错误、-32601 方法不存在、-32602 参数错误）
+	Message string `json:"message"` // 错误描述信息
 }
 
+// jsonRPCResponse 表示标准 JSON-RPC 2.0 响应报文结构。
 type jsonRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *jsonRPCError   `json:"error,omitempty"`
+	JSONRPC string          `json:"jsonrpc"`          // 协议版本（固定 "2.0"）
+	ID      json.RawMessage `json:"id"`               // 对应的请求 ID
+	Result  any             `json:"result,omitempty"` // 成功时的返回值
+	Error   *jsonRPCError   `json:"error,omitempty"`  // 失败时的错误对象
 }
 
+// EthRPCHandler 实现兼容以太坊生态工具（MetaMask、ethers.js、viem）的 JSON-RPC 2.0 服务端处理器。
 type EthRPCHandler struct {
-	service BlockService
+	service BlockService // 后端区块链服务接口
 }
 
+// NewEthRPCHandler 创建一个关联指定 BlockService 的 EthRPCHandler 实例。
 func NewEthRPCHandler(service BlockService) *EthRPCHandler {
 	return &EthRPCHandler{service: service}
 }
 
+// HandleRPC 处理 POST / 或 POST /rpc 的 JSON-RPC 请求（限制最大请求体 2MB），同时支持单条请求与数组批量请求。
 func (h *EthRPCHandler) HandleRPC(c echo.Context) error {
 	body, err := io.ReadAll(io.LimitReader(c.Request().Body, 2*1024*1024))
 	if err != nil {
@@ -76,6 +82,7 @@ func (h *EthRPCHandler) HandleRPC(c echo.Context) error {
 	return c.JSON(http.StatusOK, h.dispatch(req))
 }
 
+// dispatch 执行单条 jsonRPCRequest 并封装包含原 ID 的 jsonRPCResponse。
 func (h *EthRPCHandler) dispatch(req jsonRPCRequest) jsonRPCResponse {
 	resp := jsonRPCResponse{
 		JSONRPC: "2.0",
@@ -94,6 +101,8 @@ func (h *EthRPCHandler) dispatch(req jsonRPCRequest) jsonRPCResponse {
 	return resp
 }
 
+// execMethod 根据以太坊 JSON-RPC 方法名分发执行具体逻辑，支持链信息、余额/Nonce/代码查询、
+// Gas 估算、eth_call 只读模拟、eth_sendRawTransaction 交易广播以及区块/交易/回执/日志查询。
 func (h *EthRPCHandler) execMethod(method string, params []json.RawMessage) (any, *jsonRPCError) {
 	bc := h.service.Chain()
 
@@ -142,6 +151,13 @@ func (h *EthRPCHandler) execMethod(method string, params []json.RawMessage) (any
 		addr, err := parseJSONAddress(params[0])
 		if err != nil {
 			return nil, invalidParams(err.Error())
+		}
+		tag := "latest"
+		if len(params) >= 2 {
+			_ = json.Unmarshal(params[1], &tag)
+		}
+		if tag == "pending" {
+			return fmt.Sprintf("0x%x", h.service.PendingNonce(addr)), nil
 		}
 		acc, _ := h.service.GetAccount(addr)
 		return fmt.Sprintf("0x%x", acc.Nonce), nil
@@ -334,16 +350,30 @@ func (h *EthRPCHandler) execMethod(method string, params []json.RawMessage) (any
 		if len(params) >= 1 {
 			_ = json.Unmarshal(params[0], &filter)
 		}
-		fromBlock := uint32(0)
-		toBlock := bc.Height()
+		height := bc.Height()
+		var fromBlock uint32
+		if height > 1000 {
+			fromBlock = height - 1000
+		}
+		toBlock := height
 		if filter.FromBlock != "" {
-			if fb, err := parseBlockTag(filter.FromBlock, bc.Height()); err == nil {
+			if fb, err := parseBlockTag(filter.FromBlock, height); err == nil {
 				fromBlock = fb
 			}
 		}
 		if filter.ToBlock != "" {
-			if tb, err := parseBlockTag(filter.ToBlock, bc.Height()); err == nil {
+			if tb, err := parseBlockTag(filter.ToBlock, height); err == nil {
 				toBlock = tb
+			}
+		}
+		if toBlock < fromBlock {
+			return nil, invalidParams("toBlock must be >= fromBlock")
+		}
+		const maxLogQuerySpan uint32 = 2000
+		if toBlock-fromBlock > maxLogQuerySpan {
+			return nil, &jsonRPCError{
+				Code:    -32005,
+				Message: fmt.Sprintf("query range too large (%d blocks); maximum is %d", toBlock-fromBlock, maxLogQuerySpan),
 			}
 		}
 		var addrPtr *types.Address
@@ -372,10 +402,12 @@ func (h *EthRPCHandler) execMethod(method string, params []json.RawMessage) (any
 	}
 }
 
+// invalidParams 构造错误码为 -32602 的标准 JSON-RPC 参数无效错误对象。
 func invalidParams(msg string) *jsonRPCError {
 	return &jsonRPCError{Code: -32602, Message: msg}
 }
 
+// toHexBig 将 *big.Int 格式化为带 "0x" 前缀、无多余前导零的以太坊十六进制数量字符串。
 func toHexBig(v *big.Int) string {
 	if v == nil || v.Sign() == 0 {
 		return "0x0"
@@ -383,6 +415,7 @@ func toHexBig(v *big.Int) string {
 	return "0x" + v.Text(16)
 }
 
+// parseJSONAddress 从 JSON-RPC 原始参数中解析并校验 20 字节以太坊地址。
 func parseJSONAddress(raw json.RawMessage) (types.Address, error) {
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
@@ -391,6 +424,7 @@ func parseJSONAddress(raw json.RawMessage) (types.Address, error) {
 	return types.ParseAddress(s)
 }
 
+// decodeHexBytes 解码带可选 0x 前缀的十六进制字符串（奇数长度时自动左侧补 0）。
 func decodeHexBytes(s string) ([]byte, error) {
 	cleaned := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s), "0x"), "0X")
 	if len(cleaned)%2 == 1 {
@@ -402,6 +436,7 @@ func decodeHexBytes(s string) ([]byte, error) {
 	return hex.DecodeString(cleaned)
 }
 
+// parseBlockTag 解析以太坊区块标签（latest/pending/safe/finalized/earliest 或十六进制高度）为具体区块高度。
 func parseBlockTag(tag string, latest uint32) (uint32, error) {
 	switch strings.ToLower(strings.TrimSpace(tag)) {
 	case "latest", "pending", "safe", "finalized", "":
@@ -418,6 +453,7 @@ func parseBlockTag(tag string, latest uint32) (uint32, error) {
 	}
 }
 
+// formatEthBlock 将内部 core.Block 转换为以太坊 JSON-RPC eth_getBlockByNumber/ByHash 兼容格式（支持 fullTx 开关）。
 func formatEthBlock(b *core.Block, bc *core.BlockChain, fullTx bool) map[string]any {
 	blockHash := b.HashBlock(core.BlockHasher{})
 	var gasUsed uint64
@@ -440,6 +476,13 @@ func formatEthBlock(b *core.Block, bc *core.BlockChain, fullTx bool) map[string]
 		tsSec = 0
 	}
 
+	stateRoot := b.DataHash.Hex()
+	receiptsRoot := b.DataHash.Hex()
+	if b.Header.Version >= 2 {
+		stateRoot = b.StateRoot.Hex()
+		receiptsRoot = b.ReceiptsRoot.Hex()
+	}
+
 	return map[string]any{
 		"number":           fmt.Sprintf("0x%x", b.Height),
 		"hash":             blockHash.Hex(),
@@ -448,8 +491,8 @@ func formatEthBlock(b *core.Block, bc *core.BlockChain, fullTx bool) map[string]
 		"sha3Uncles":       "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
 		"logsBloom":        emptyBloom,
 		"transactionsRoot": b.DataHash.Hex(),
-		"stateRoot":        b.DataHash.Hex(),
-		"receiptsRoot":     b.DataHash.Hex(),
+		"stateRoot":        stateRoot,
+		"receiptsRoot":     receiptsRoot,
 		"miner":            b.Validator.Address().Hex(),
 		"difficulty":       "0x1",
 		"totalDifficulty":  fmt.Sprintf("0x%x", b.Height+1),
@@ -464,6 +507,7 @@ func formatEthBlock(b *core.Block, bc *core.BlockChain, fullTx bool) map[string]
 	}
 }
 
+// formatEthTransaction 将内部 core.Transaction 转换为以太坊标准交易 JSON-RPC 对象。
 func formatEthTransaction(tx *core.Transaction, blockHash types.Hash, blockNum uint32, txIndex uint32) map[string]any {
 	var toVal any = nil
 	if tx.To != nil {
@@ -497,6 +541,7 @@ func formatEthTransaction(tx *core.Transaction, blockHash types.Hash, blockNum u
 	}
 }
 
+// formatEthReceipt 将内部 core.TxReceipt 转换为以太坊标准交易回执 JSON-RPC 对象。
 func formatEthReceipt(rec *core.TxReceipt, txType byte) map[string]any {
 	status := "0x0"
 	if rec.Success {
@@ -532,6 +577,7 @@ func formatEthReceipt(rec *core.TxReceipt, txType byte) map[string]any {
 	}
 }
 
+// formatEthLog 将内部 core.EthLog 转换为以太坊标准事件日志 JSON-RPC 对象。
 func formatEthLog(lg core.EthLog) map[string]any {
 	topics := make([]string, len(lg.Topics))
 	for i, t := range lg.Topics {

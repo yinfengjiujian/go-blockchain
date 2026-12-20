@@ -7,23 +7,37 @@ import (
 	"time"
 )
 
-var ErrBlockKnown = errors.New("block already known")
+var (
+	// ErrBlockKnown 表示待验证区块的高度已经存在于本地链上，属于已知区块。
+	ErrBlockKnown = errors.New("block already known")
+	// ErrInvalidPrevHash 表示待验证区块的 PrevBlockHash 与本地父区块哈希不匹配（说明发生了链分叉）。
+	ErrInvalidPrevHash = errors.New("invalid previous block hash")
+)
 
+// Validator 定义区块共识与合法性验证接口。
 type Validator interface {
 	ValidateBlock(b *Block) error
 }
 
+// BlockValidator 实现基于 PoA（权威证明）轮询与超时补位规则的区块验证器。
 type BlockValidator struct {
-	bc *BlockChain
+	bc *BlockChain // 关联的本地区块链实例，用于查询当前链高度、父区块头与验证者列表
 }
 
+// NewBlockValidator 创建一个关联指定区块链实例的 BlockValidator。
 func NewBlockValidator(bc *BlockChain) *BlockValidator {
 	return &BlockValidator{
 		bc: bc,
 	}
 }
 
-// ValidateBlock checks block continuity, signatures, and PoA turn / timeout-skip rules.
+// ValidateBlock 对传入区块执行完整校验：
+// 1. 重复高度检查（已存在则返回 ErrBlockKnown）；
+// 2. 高度连续性检查（必须等于当前链高度 + 1）；
+// 3. 父区块哈希链接检查（PrevBlockHash 必须等于父区块头的哈希）；
+// 4. 区块密码学验签与内部交易、DataHash 完整性校验（b.Verify()）；
+// 5. PoA 共识轮次检查：主出块节点为 validators[height % N]；若非主节点出块，
+//    则属于备选验证者超时补位（timeout-skip），必须满足与上一区块的时间间隔 >= (offset+1)*blockInterval。
 func (bv *BlockValidator) ValidateBlock(b *Block) error {
 	if bv.bc.HasBlock(b.Height) {
 		return ErrBlockKnown
@@ -40,7 +54,7 @@ func (bv *BlockValidator) ValidateBlock(b *Block) error {
 	}
 	hash := BlockHasher{}.Hash(prevHeader)
 	if hash != b.PrevBlockHash {
-		return fmt.Errorf("the hash of the previous block (%s) is invalid", b.PrevBlockHash)
+		return fmt.Errorf("%w: %s", ErrInvalidPrevHash, b.PrevBlockHash)
 	}
 
 	if err := b.Verify(); err != nil {
@@ -63,7 +77,7 @@ func (bv *BlockValidator) ValidateBlock(b *Block) error {
 		}
 
 		if foundOffset > 0 {
-			// Backup validators may step in only after primary slot timeout has elapsed.
+			// 仅当主出块者超时未出块时，顺位备选验证者才允许按偏移量接管出块
 			blockInterval := bv.bc.BlockInterval()
 			if blockInterval <= 0 {
 				blockInterval = 2 * time.Second

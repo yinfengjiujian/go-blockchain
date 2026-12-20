@@ -8,65 +8,120 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
+// TxPool 管理节点接收到的待打包交易内存池（Mempool），负责去重、单地址 O(1) 限流索引、容量淘汰及按 Nonce 排序。
 type TxPool struct {
-	mu        sync.Mutex
-	all       *TxSortedMap
-	pending   *TxSortedMap
-	maxLength int
+	mu        sync.Mutex                               // 互斥锁，串行化 Add/Requeue/Remove 时的多表一致性更新
+	all       *TxSortedMap                             // 已见过的全部交易缓存（用于网络广播去重与容量上限控制）
+	pending   *TxSortedMap                             // 当前待出块打包的交易集合
+	bySender  map[types.Address]map[uint64]types.Hash  // pending 中发送方地址 -> Nonce -> 交易哈希的 O(1) 索引
+	maxLength int                                      // 交易池允许缓存的最大交易数量上限
 }
 
+// NewTxPool 创建并返回一个指定最大容量上限 maxLength 的 TxPool 实例。
 func NewTxPool(maxLength int) *TxPool {
 	return &TxPool{
 		all:       NewTxSortedMap(),
 		pending:   NewTxSortedMap(),
+		bySender:  make(map[types.Address]map[uint64]types.Hash),
 		maxLength: maxLength,
 	}
 }
 
-func (p *TxPool) Add(tx *core.Transaction) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// trackPendingLocked 在已持有 p.mu 的前提下将交易登记到 bySender 索引。
+func (p *TxPool) trackPendingLocked(tx *core.Transaction, hash types.Hash) {
+	sender := tx.From()
+	if sender.IsZero() {
+		return
+	}
+	nonces := p.bySender[sender]
+	if nonces == nil {
+		nonces = make(map[uint64]types.Hash)
+		p.bySender[sender] = nonces
+	}
+	nonces[tx.Nonce] = hash
+}
 
+// untrackPendingLocked 在已持有 p.mu 的前提下从 bySender 索引移除交易。
+func (p *TxPool) untrackPendingLocked(tx *core.Transaction, hash types.Hash) {
+	if tx == nil {
+		return
+	}
+	sender := tx.From()
+	if sender.IsZero() {
+		return
+	}
+	if nonces, ok := p.bySender[sender]; ok {
+		if existingHash, exists := nonces[tx.Nonce]; exists && existingHash == hash {
+			delete(nonces, tx.Nonce)
+		}
+		if len(nonces) == 0 {
+			delete(p.bySender, sender)
+		}
+	}
+}
+
+// addLocked 在已持有 p.mu 的前提下执行限流检查、容量淘汰并写入 all 与 pending。
+func (p *TxPool) addLocked(tx *core.Transaction, skipAllCheck bool) {
 	hash := tx.Hash(core.TxHasher{})
-	if p.all.Contains(hash) {
+	if skipAllCheck {
+		if p.pending.Contains(hash) {
+			return
+		}
+	} else if p.all.Contains(hash) {
 		return
 	}
 
-	// Cap pending transactions per sender and reject duplicate (sender, nonce) spam.
+	// O(1) 限制单个发送方在 pending 中的排队数量并拦截同 (sender, nonce) 重复交易
 	sender := tx.From()
 	if !sender.IsZero() {
-		senderCount := 0
-		for _, existing := range p.pending.Copy() {
-			if existing.From() == sender {
-				if existing.Nonce == tx.Nonce {
-					return
-				}
-				senderCount++
+		if nonces := p.bySender[sender]; nonces != nil {
+			if _, dup := nonces[tx.Nonce]; dup {
+				return
 			}
-		}
-		if senderCount >= 20 {
-			return
+			if len(nonces) >= 20 {
+				return
+			}
 		}
 	}
 
-	// Prune the oldest transaction from both all and pending when full.
-	if p.all.Count() >= p.maxLength {
+	// 池满时从 all 与 pending 中同时淘汰最早加入的交易
+	if p.all.Count() >= p.maxLength && !p.all.Contains(hash) {
 		if oldest := p.all.First(); oldest != nil {
 			oldestHash := oldest.Hash(core.TxHasher{})
 			p.all.Remove(oldestHash)
-			p.pending.Remove(oldestHash)
+			if removed := p.pending.Get(oldestHash); removed != nil {
+				p.pending.Remove(oldestHash)
+				p.untrackPendingLocked(removed, oldestHash)
+			}
 		}
 	}
 
 	p.all.Add(tx)
 	p.pending.Add(tx)
+	p.trackPendingLocked(tx, hash)
 }
 
+// Add 将一笔已验签交易加入交易池（经 all 去重、O(1) 单地址限流及容量淘汰）。
+func (p *TxPool) Add(tx *core.Transaction) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addLocked(tx, false)
+}
+
+// Requeue 将分叉重组中被孤立的有效交易重新放回待打包队列 pending，
+// 绕过 all 历史去重检查以免刚刚从本地池打包出去的交易在回滚后丢失。
+func (p *TxPool) Requeue(tx *core.Transaction) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addLocked(tx, true)
+}
+
+// Contains 判断指定哈希的交易是否已存在于交易池历史记录 all 中。
 func (p *TxPool) Contains(hash types.Hash) bool {
 	return p.all.Contains(hash)
 }
 
-// Pending returns a thread-safe snapshot of pending transactions ordered by Nonce ascending.
+// Pending 返回当前所有待打包交易的线程安全快照切片，按 Nonce 升序排列（相同 Nonce 按首次接收时间排序）。
 func (p *TxPool) Pending() []*core.Transaction {
 	txs := p.pending.Copy()
 	sort.SliceStable(txs, func(i, j int) bool {
@@ -78,26 +133,54 @@ func (p *TxPool) Pending() []*core.Transaction {
 	return txs
 }
 
+// ClearPending 清空所有待打包交易列表与发送方 Nonce 索引（保留 all 去重缓存）。
 func (p *TxPool) ClearPending() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.pending.Clear()
+	p.bySender = make(map[types.Address]map[uint64]types.Hash)
 }
 
+// RemovePending 从待打包队列及发送方索引中移除指定哈希列表对应的交易（通常在区块打包或同步上链后调用）。
 func (p *TxPool) RemovePending(hashes ...types.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, h := range hashes {
-		p.pending.Remove(h)
+		if tx := p.pending.Get(h); tx != nil {
+			p.pending.Remove(h)
+			p.untrackPendingLocked(tx, h)
+		}
 	}
 }
 
+// PendingCount 返回当前待打包队列中的交易数量。
 func (p *TxPool) PendingCount() int {
 	return p.pending.Count()
 }
 
-type TxSortedMap struct {
-	lock   sync.RWMutex
-	lookup map[types.Hash]*core.Transaction
-	txx    *types.List[*core.Transaction]
+// PendingNonce 基于链上已确认 Nonce 计算指定地址在交易池中的下一个连续可用 Nonce（用于 eth_getTransactionCount("pending") 与水龙头防跳号）。
+func (p *TxPool) PendingNonce(addr types.Address, confirmed uint64) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	nonces := p.bySender[addr]
+	n := confirmed
+	for nonces != nil {
+		if _, exists := nonces[n]; !exists {
+			break
+		}
+		n++
+	}
+	return n
 }
 
+// TxSortedMap 是一个维护插入顺序且支持 O(1) 哈希查找的并发安全交易容器。
+type TxSortedMap struct {
+	lock   sync.RWMutex                        // 读写锁，保护 lookup 与 txx 一致性
+	lookup map[types.Hash]*core.Transaction    // 交易哈希 -> 交易对象快速索引
+	txx    *types.List[*core.Transaction]      // 按插入顺序存储的交易列表
+}
+
+// NewTxSortedMap 创建并初始化一个空的 TxSortedMap。
 func NewTxSortedMap() *TxSortedMap {
 	return &TxSortedMap{
 		lookup: make(map[types.Hash]*core.Transaction),
@@ -105,6 +188,7 @@ func NewTxSortedMap() *TxSortedMap {
 	}
 }
 
+// First 返回最早插入的交易对象；若容器为空则返回 nil。
 func (t *TxSortedMap) First() *core.Transaction {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
@@ -116,6 +200,7 @@ func (t *TxSortedMap) First() *core.Transaction {
 	return t.lookup[first.Hash(core.TxHasher{})]
 }
 
+// Get 根据交易哈希从容器中查找对应交易；不存在时返回 nil。
 func (t *TxSortedMap) Get(h types.Hash) *core.Transaction {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
@@ -123,6 +208,7 @@ func (t *TxSortedMap) Get(h types.Hash) *core.Transaction {
 	return t.lookup[h]
 }
 
+// Add 向容器添加一笔交易（若哈希已存在则忽略，否则追加至队尾）。
 func (t *TxSortedMap) Add(tx *core.Transaction) {
 	hash := tx.Hash(core.TxHasher{})
 
@@ -135,6 +221,7 @@ func (t *TxSortedMap) Add(tx *core.Transaction) {
 	}
 }
 
+// Remove 根据交易哈希从有序列表和索引字典中删除对应交易。
 func (t *TxSortedMap) Remove(h types.Hash) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
@@ -145,6 +232,7 @@ func (t *TxSortedMap) Remove(h types.Hash) {
 	}
 }
 
+// Copy 返回当前容器内所有交易指针的切片浅拷贝（按插入顺序）。
 func (t *TxSortedMap) Copy() []*core.Transaction {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
@@ -154,6 +242,7 @@ func (t *TxSortedMap) Copy() []*core.Transaction {
 	return out
 }
 
+// Count 返回容器中当前包含的交易总数。
 func (t *TxSortedMap) Count() int {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
@@ -161,6 +250,7 @@ func (t *TxSortedMap) Count() int {
 	return len(t.lookup)
 }
 
+// Contains 检查容器中是否存在指定哈希的交易。
 func (t *TxSortedMap) Contains(h types.Hash) bool {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
@@ -169,6 +259,7 @@ func (t *TxSortedMap) Contains(h types.Hash) bool {
 	return ok
 }
 
+// Clear 清空容器中的所有交易记录。
 func (t *TxSortedMap) Clear() {
 	t.lock.Lock()
 	defer t.lock.Unlock()

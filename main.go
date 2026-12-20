@@ -1,6 +1,10 @@
+// Package main 提供 duanBlock 区块链节点的命令行入口，支持本地 4 节点演示集群（demo）、
+// 创世配置与密钥初始化（init）、单节点独立部署（node）以及命令行发送测试交易（send-tx）四种运行模式。
 package main
 
 import (
+	"bytes"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -8,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,8 +28,9 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
+// main 解析命令行参数并根据 --mode 标志分发到 init、send-tx、node 或默认 demo 运行模式。
 func main() {
-	mode := flag.String("mode", "demo", "run mode: demo (4-node cluster), init (generate genesis & keys), node (single node), or send-tx")
+	mode := flag.String("mode", "demo", "run mode: demo, init, node, compact, demo-bot, or send-tx")
 	nodeID := flag.String("id", "node0", "node ID")
 	listenAddr := flag.String("listen", ":3000", "P2P TCP listen address")
 	apiAddr := flag.String("api", ":9991", "HTTP / Ethereum JSON-RPC / Explorer UI listen address")
@@ -38,6 +44,8 @@ func main() {
 	blockTime := flag.Duration("block-time", 2*time.Second, "PoA block interval")
 	apiURL := flag.String("api-url", "http://localhost:9991", "target node HTTP API base URL for send-tx mode")
 	amount := flag.Float64("amount", 5, "transfer amount in DUAN for send-tx mode")
+	minInterval := flag.Duration("min-interval", 2*time.Minute, "minimum interval between demo-bot transactions")
+	maxInterval := flag.Duration("max-interval", 5*time.Minute, "maximum interval between demo-bot transactions")
 	flag.Parse()
 
 	switch *mode {
@@ -51,6 +59,14 @@ func main() {
 		if err := runSendTx(strings.TrimRight(*apiURL, "/"), senderKey, receiverKey.PublicKey().Address(), *amount); err != nil {
 			log.Fatal(err)
 		}
+	case "compact":
+		if err := runCompact(*dataDir); err != nil {
+			log.Fatal(err)
+		}
+	case "demo-bot":
+		if err := runDemoBot(strings.TrimRight(*apiURL, "/"), *dataDir, *minInterval, *maxInterval); err != nil {
+			log.Fatal(err)
+		}
 	case "node":
 		runSingleNode(*nodeID, *listenAddr, *apiAddr, *seedsFlag, *dataDir, *genesisPath, *keyFile, *faucetKeyFile, *validatorIdx, *blockTime)
 	default:
@@ -58,6 +74,7 @@ func main() {
 	}
 }
 
+// runInit 在指定数据目录下批量生成验证者密钥文件（validator-*.json）、水龙头密钥文件（faucet.json）以及 genesis.json 创世配置。
 func runInit(dataRoot string, count int, blockTime time.Duration) error {
 	if count < 1 {
 		count = 1
@@ -105,6 +122,196 @@ func runInit(dataRoot string, count int, blockTime time.Duration) error {
 	return nil
 }
 
+// runCompact 对指定文件或目录下所有节点子目录的 chain.db 执行离线 bbolt 压缩以回收空闲页。
+func runCompact(dataRoot string) error {
+	var targets []string
+	info, err := os.Stat(dataRoot)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		targets = append(targets, dataRoot)
+	} else {
+		direct := filepath.Join(dataRoot, "chain.db")
+		if _, err := os.Stat(direct); err == nil {
+			targets = append(targets, direct)
+		}
+		entries, err := os.ReadDir(dataRoot)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				p := filepath.Join(dataRoot, e.Name(), "chain.db")
+				if _, err := os.Stat(p); err == nil {
+					targets = append(targets, p)
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("no chain.db found under %s", dataRoot)
+	}
+	for _, dbPath := range targets {
+		before, after, err := core.CompactBoltDB(dbPath)
+		if err != nil {
+			return fmt.Errorf("%s: %w", dbPath, err)
+		}
+		fmt.Printf("Compacted %s: %.2f MB -> %.2f MB (saved %.2f MB)\n",
+			dbPath,
+			float64(before)/(1024*1024),
+			float64(after)/(1024*1024),
+			float64(before-after)/(1024*1024),
+		)
+	}
+	return nil
+}
+
+// runDemoBot 使用两个独立演示钱包在 [minInterval, maxInterval] 随机间隔内互转极小额 DUAN，
+// 保持链上持续有真实签名交易同时将磁盘增量控制在每天几百 KB；收到中断信号时优雅退出。
+func runDemoBot(apiBase, botDir string, minInterval, maxInterval time.Duration) error {
+	if minInterval < 10*time.Second {
+		minInterval = 10 * time.Second
+	}
+	if maxInterval < minInterval {
+		maxInterval = minInterval
+	}
+
+	botA, err := crypto.LoadOrCreateKeyFile(filepath.Join(botDir, "bot-a.json"))
+	if err != nil {
+		return fmt.Errorf("load bot-a key: %w", err)
+	}
+	botB, err := crypto.LoadOrCreateKeyFile(filepath.Join(botDir, "bot-b.json"))
+	if err != nil {
+		return fmt.Errorf("load bot-b key: %w", err)
+	}
+	addrA := botA.PublicKey().Address()
+	addrB := botB.PublicKey().Address()
+	fmt.Printf("demo-bot started: botA=%s botB=%s api=%s interval=[%s,%s]\n",
+		addrA.Hex(), addrB.Hex(), apiBase, minInterval, maxInterval)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	fetchJSON := func(path string, dst any) error {
+		resp, err := client.Get(apiBase + path)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return fmt.Errorf("GET %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		return json.NewDecoder(resp.Body).Decode(dst)
+	}
+
+	minRequired := big.NewInt(21_000*1_000_000_000 + 2_000_000_000_000_000) // gas + 0.002 DUAN
+	for {
+		var wait time.Duration
+		if maxInterval > minInterval {
+			wait = minInterval + time.Duration(rng.Int63n(int64(maxInterval-minInterval)))
+		} else {
+			wait = minInterval
+		}
+
+		var status struct {
+			ChainID uint64 `json:"chainId"`
+		}
+		var accA, accB struct {
+			BalanceWei string `json:"balanceWei"`
+			Nonce      uint64 `json:"nonce"`
+		}
+		if err := fetchJSON("/status", &status); err != nil {
+			fmt.Printf("demo-bot status error: %v\n", err)
+			wait = 30 * time.Second
+		} else if err := fetchJSON("/account/"+addrA.Hex(), &accA); err != nil {
+			fmt.Printf("demo-bot accountA error: %v\n", err)
+			wait = 30 * time.Second
+		} else if err := fetchJSON("/account/"+addrB.Hex(), &accB); err != nil {
+			fmt.Printf("demo-bot accountB error: %v\n", err)
+			wait = 30 * time.Second
+		} else {
+			balA, _ := new(big.Int).SetString(accA.BalanceWei, 10)
+			balB, _ := new(big.Int).SetString(accB.BalanceWei, 10)
+			if balA == nil {
+				balA = big.NewInt(0)
+			}
+			if balB == nil {
+				balB = big.NewInt(0)
+			}
+
+			var (
+				senderKey crypto.PrivateKey
+				toAddr    types.Address
+				useNonce  uint64
+				avail     *big.Int
+			)
+			if balA.Cmp(balB) >= 0 {
+				senderKey, toAddr, useNonce, avail = botA, addrB, accA.Nonce, balA
+			} else {
+				senderKey, toAddr, useNonce, avail = botB, addrA, accB.Nonce, balB
+			}
+
+			if avail.Cmp(minRequired) < 0 {
+				fmt.Printf("demo-bot waiting for initial funds on %s or %s\n", addrA.Hex(), addrB.Hex())
+				wait = 30 * time.Second
+			} else {
+				// 0.001 ~ 0.020 DUAN 随机微额互转
+				milli := int64(1 + rng.Intn(20))
+				amountWei := new(big.Int).Mul(big.NewInt(milli), big.NewInt(1_000_000_000_000_000))
+				chainID := new(big.Int).SetUint64(status.ChainID)
+				tx := &core.Transaction{
+					ChainID:  chainID,
+					Nonce:    useNonce,
+					GasPrice: big.NewInt(1_000_000_000),
+					GasLimit: 21_000,
+					To:       &toAddr,
+					Value:    amountWei,
+				}
+				if err := tx.SignEIP155(chainID, senderKey); err != nil {
+					fmt.Printf("demo-bot sign error: %v\n", err)
+					wait = 30 * time.Second
+				} else {
+					var buf bytes.Buffer
+					if err := gob.NewEncoder(&buf).Encode(tx); err != nil {
+						fmt.Printf("demo-bot encode error: %v\n", err)
+					} else {
+						resp, err := client.Post(apiBase+"/submit/tx", "application/octet-stream", &buf)
+						if err != nil {
+							fmt.Printf("demo-bot submit error: %v\n", err)
+							wait = 30 * time.Second
+						} else {
+							body, _ := io.ReadAll(resp.Body)
+							_ = resp.Body.Close()
+							if resp.StatusCode == http.StatusAccepted {
+								fmt.Printf("demo-bot sent %.3f DUAN %s -> %s nonce=%d next=%s\n",
+									float64(milli)/1000.0, senderKey.PublicKey().Address().Hex()[:10], toAddr.Hex()[:10], useNonce, wait.Round(time.Second))
+							} else {
+								fmt.Printf("demo-bot submit rejected HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+								wait = 30 * time.Second
+							}
+						}
+					}
+				}
+			}
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-sigCh:
+			timer.Stop()
+			fmt.Println("demo-bot exiting")
+			return nil
+		}
+	}
+}
+
+// runSingleNode 读取创世文件（或使用默认测试网参数）、验证者/水龙头密钥及种子节点配置，启动单个独立全节点/验证者节点。
 func runSingleNode(
 	nodeID, listenAddr, apiAddr, seedsFlag, dataRoot, genesisPath, keyFile, faucetKeyFile string,
 	validatorIdx int,
@@ -216,6 +423,7 @@ func runSingleNode(
 	srv.Stop()
 }
 
+// defaultPoAValidators 基于固定种子确定性派生 3 个默认演示 PoA 验证者私钥与公钥集合。
 func defaultPoAValidators() ([]crypto.PrivateKey, []crypto.PublicKey) {
 	keys := []crypto.PrivateKey{
 		crypto.NewPrivateKeyFromSeed("duanBlock-poa-validator-0"),
@@ -229,10 +437,12 @@ func defaultPoAValidators() ([]crypto.PrivateKey, []crypto.PublicKey) {
 	return keys, pubs
 }
 
+// ethDecimals18 返回 10^18（即 1 个主币 DUAN 对应的最小精度 Wei 数量）。
 func ethDecimals18() *big.Int {
 	return new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 }
 
+// defaultDemoKeysAndAlloc 生成本地演示集群使用的发送方、接收方与水龙头密钥，以及创世初始余额分配表。
 func defaultDemoKeysAndAlloc() (sender, receiver, faucet crypto.PrivateKey, alloc map[types.Address]*big.Int) {
 	sender = crypto.NewPrivateKeyFromSeed("duanBlock-demo-sender")
 	receiver = crypto.NewPrivateKeyFromSeed("duanBlock-demo-receiver")
@@ -246,6 +456,8 @@ func defaultDemoKeysAndAlloc() (sender, receiver, faucet crypto.PrivateKey, allo
 	return
 }
 
+// runDemo 启动本地 4 节点演示集群（3 个 PoA 验证者节点 + 1 个延迟 6 秒加入的同步节点），
+// 并在首次启动时自动提交示例原生转账与 ERC-20 发币交易，直至收到系统中断信号优雅退出。
 func runDemo(dataRoot string, blockTime time.Duration) {
 	valKeys, valPubs := defaultPoAValidators()
 	senderKey, receiverKey, faucetKey, alloc := defaultDemoKeysAndAlloc()
@@ -402,12 +614,14 @@ func runDemo(dataRoot string, blockTime time.Duration) {
 	}
 }
 
+// waitForSignal 阻塞等待 SIGINT 或 SIGTERM 系统信号，用于触发节点优雅停机。
 func waitForSignal() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 }
 
+// makeServer 封装 network.NewService，初始化失败时直接记录致命日志并退出程序。
 func makeServer(opt network.ServerOpts) *network.Server {
 	service, err := network.NewService(opt)
 	if err != nil {
@@ -416,6 +630,7 @@ func makeServer(opt network.ServerOpts) *network.Server {
 	return service
 }
 
+// submitRawEthTx 通过 HTTP POST 调用目标节点的 eth_sendRawTransaction JSON-RPC 接口提交已签名原始以太坊交易。
 func submitRawEthTx(apiURL string, rawBytes []byte) (string, error) {
 	reqBody, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -444,6 +659,7 @@ func submitRawEthTx(apiURL string, rawBytes []byte) (string, error) {
 	return rpcResp.Result, nil
 }
 
+// runSendTx 查询发送方当前 Nonce 后构造并签名一笔 EIP-155 原生转账交易，提交到目标节点并轮询等待打包确认。
 func runSendTx(apiURL string, senderKey crypto.PrivateKey, toAddr types.Address, amountDUAN float64) error {
 	senderAddr := senderKey.PublicKey().Address()
 	resp, err := http.Get(fmt.Sprintf("%s/account/%s", apiURL, senderAddr.Hex()))

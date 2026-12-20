@@ -10,18 +10,22 @@ import (
 )
 
 const (
-	EthTxTypeLegacy  byte = 0x00
+	// EthTxTypeLegacy 表示传统以太坊 RLP 交易（无类型前缀字节）。
+	EthTxTypeLegacy byte = 0x00
+	// EthTxTypeEIP2930 表示支持访问列表的 EIP-2930 类型交易（前缀 0x01）。
 	EthTxTypeEIP2930 byte = 0x01
+	// EthTxTypeEIP1559 表示支持动态费用模型的 EIP-1559 类型交易（前缀 0x02）。
 	EthTxTypeEIP1559 byte = 0x02
 )
 
+// AccessTuple 表示 EIP-2930 / EIP-1559 交易访问列表中的单条记录（目标地址及其预热的存储槽键集合）。
 type AccessTuple struct {
-	Address     types.Address
-	StorageKeys []types.Hash
+	Address     types.Address // 被访问的合约地址
+	StorageKeys []types.Hash  // 预访问的 32 字节存储槽键列表
 }
 
-// DecodeRawEthTransaction decodes an Ethereum Legacy, EIP-2930 (0x01), or EIP-1559 (0x02) raw transaction,
-// verifies its signature via ecrecover, and returns a populated *Transaction.
+// DecodeRawEthTransaction 解码以太坊标准 Legacy、EIP-2930 (0x01) 或 EIP-1559 (0x02) 原始 RLP 交易字节，
+// 通过 ecrecover 验证发送方签名与地址，并填充返回完整的 *Transaction 对象。
 func DecodeRawEthTransaction(raw []byte) (*Transaction, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty raw transaction")
@@ -58,6 +62,7 @@ func DecodeRawEthTransaction(raw []byte) (*Transaction, error) {
 	return tx, nil
 }
 
+// decodeLegacyTx 解码 9 元组 RLP 格式的以太坊传统（Legacy / EIP-155）交易。
 func decodeLegacyTx(raw []byte) (*Transaction, error) {
 	item, err := DecodeRLP(raw)
 	if err != nil {
@@ -132,6 +137,7 @@ func decodeLegacyTx(raw []byte) (*Transaction, error) {
 	}, nil
 }
 
+// decodeEIP2930Tx 解码 11 元组 RLP 格式的 EIP-2930 类型交易（不含 0x01 前缀字节）。
 func decodeEIP2930Tx(payload []byte) (*Transaction, error) {
 	item, err := DecodeRLP(payload)
 	if err != nil {
@@ -208,6 +214,7 @@ func decodeEIP2930Tx(payload []byte) (*Transaction, error) {
 	}, nil
 }
 
+// decodeEIP1559Tx 解码 12 元组 RLP 格式的 EIP-1559 类型交易（不含 0x02 前缀字节）。
 func decodeEIP1559Tx(payload []byte) (*Transaction, error) {
 	item, err := DecodeRLP(payload)
 	if err != nil {
@@ -288,6 +295,7 @@ func decodeEIP1559Tx(payload []byte) (*Transaction, error) {
 	}, nil
 }
 
+// decodeAccessList 将 RLP 列表节点解码为 AccessTuple 访问列表切片。
 func decodeAccessList(item RLPItem) ([]AccessTuple, error) {
 	if !item.IsList {
 		return nil, errors.New("access list must be an RLP list")
@@ -320,6 +328,7 @@ func decodeAccessList(item RLPItem) ([]AccessTuple, error) {
 	return out, nil
 }
 
+// encodeAccessList 将 AccessTuple 切片编码为符合 RLP 规范的嵌套 RLPList。
 func encodeAccessList(list []AccessTuple) RLPItem {
 	items := make([]RLPItem, 0, len(list))
 	for _, tuple := range list {
@@ -335,6 +344,7 @@ func encodeAccessList(list []AccessTuple) RLPItem {
 	return RLPList(items...)
 }
 
+// encodeAddressPtr 将可选地址指针编码为 RLPBytes（nil 编码为空字节串，表示部署合约）。
 func encodeAddressPtr(addr *types.Address) RLPItem {
 	if addr == nil {
 		return RLPBytes(nil)
@@ -342,7 +352,8 @@ func encodeAddressPtr(addr *types.Address) RLPItem {
 	return RLPBytes(addr.ToSlice())
 }
 
-// SigningHash computes the Ethereum signing digest and recovery ID for the transaction.
+// EthSigningHashAndRecID 根据交易类型（Legacy/EIP-155/EIP-2930/EIP-1559）重新构造待签名原像的 Keccak-256 摘要，
+// 并从 V 分量中提取对应的恢复 ID（recID，0 或 1），用于后续公钥恢复验签。
 func (tr *Transaction) EthSigningHashAndRecID() (types.Hash, byte, error) {
 	if tr.V == nil || tr.R == nil || tr.S == nil {
 		return types.Hash{}, 0, errors.New("missing V/R/S signature")
@@ -421,6 +432,8 @@ func (tr *Transaction) EthSigningHashAndRecID() (types.Hash, byte, error) {
 	}
 }
 
+// VerifyEthSignature 通过 ecrecover 还原以太坊交易签名者的公钥和地址，校验签名有效性及发送方匹配情况，
+// 并在成功后回填 Form、FromAddr 与 Signature 字段。
 func (tr *Transaction) VerifyEthSignature() error {
 	digest, recID, err := tr.EthSigningHashAndRecID()
 	if err != nil {
@@ -445,7 +458,8 @@ func (tr *Transaction) VerifyEthSignature() error {
 	return nil
 }
 
-// SignEIP155 signs the transaction in standard Ethereum EIP-155 RLP format and populates RawBytes.
+// SignEIP155 使用标准以太坊 EIP-155 RLP 格式对交易进行签名（含 chainID 防重放），
+// 并填充 V/R/S、Signature、Form、FromAddr、RawBytes 与交易哈希。
 func (tr *Transaction) SignEIP155(chainID *big.Int, privateKey crypto.PrivateKey) error {
 	if chainID == nil || chainID.Sign() <= 0 {
 		chainID = big.NewInt(1)
@@ -509,7 +523,8 @@ func (tr *Transaction) SignEIP155(chainID *big.Int, privateKey crypto.PrivateKey
 	return nil
 }
 
-// ComputeContractAddress computes the standard Ethereum CREATE contract address: Keccak256(RLP([sender, nonce]))[12:].
+// ComputeContractAddress 按以太坊 CREATE 规则确定性计算新部署合约的地址：
+// Keccak256(RLP([sender, nonce]))[12:]。
 func ComputeContractAddress(sender types.Address, nonce uint64) types.Address {
 	rlpBytes := RLPList(
 		RLPBytes(sender.ToSlice()),

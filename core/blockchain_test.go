@@ -31,10 +31,13 @@ func TestAddBlock(t *testing.T) {
 		assert.Nil(t, bc.AddBlock(block))
 	}
 
-	// 区块高度为1
+	// 区块高度为 lenBlocks，且创世头与最新头均可正常查询
 	assert.Equal(t, bc.Height(), uint32(lenBlocks))
-	// 区块的headers  为 1000个区块 + 创世纪初始化区块
-	assert.Equal(t, len(bc.headers), lenBlocks+1)
+	assert.True(t, bc.HasBlock(uint32(lenBlocks)))
+	_, err := bc.GetHeader(0)
+	assert.Nil(t, err)
+	_, err = bc.GetHeader(uint32(lenBlocks))
+	assert.Nil(t, err)
 
 	// 不能随便添加区块高度为89的 区块  所以 判断为notNil  就是有异常抛出的，所以为notNil  达到预期
 	assert.NotNil(t, bc.AddBlock(randomBlock(t, 89, types.Hash{})))

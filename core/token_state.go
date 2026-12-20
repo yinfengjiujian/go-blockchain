@@ -12,35 +12,40 @@ import (
 	"github.com/yinfengjiujian/blockChain/types"
 )
 
+// TokenInfo 记录链上已部署 ERC-20 代币合约的基本元信息。
 type TokenInfo struct {
-	Address     types.Address
-	Creator     types.Address
-	Name        string
-	Symbol      string
-	Decimals    uint8
-	TotalSupply *big.Int
-	CreatedAt   uint32
-	TxHash      types.Hash
+	Address     types.Address // 代币合约地址（由创建者地址与 Nonce 确定性派生）
+	Creator     types.Address // 代币创建者地址
+	Name        string        // 代币全称（1..32 字符）
+	Symbol      string        // 代币符号（1..12 非空白字符，不可为保留字 DUAN）
+	Decimals    uint8         // 代币小数精度（最大 18）
+	TotalSupply *big.Int      // 代币总发行量（最小精度单位）
+	CreatedAt   uint32        // 创建该代币所在的区块高度
+	TxHash      types.Hash    // 创建该代币的交易哈希
 }
 
+// TokenBalanceKey 是代币余额映射表的复合索引键（代币地址 + 持有人地址）。
 type TokenBalanceKey struct {
-	Token types.Address
-	Owner types.Address
+	Token types.Address // 代币合约地址
+	Owner types.Address // 持有人地址
 }
 
+// TokenAllowanceKey 是代币授权额度映射表的复合索引键（代币地址 + 授权人 + 被授权人）。
 type TokenAllowanceKey struct {
-	Token   types.Address
-	Owner   types.Address
-	Spender types.Address
+	Token   types.Address // 代币合约地址
+	Owner   types.Address // 代币拥有者地址
+	Spender types.Address // 被授权可代扣的消费方地址
 }
 
+// TokenState 管理链上所有 ERC-20 代币的元数据、账户代币余额及授权额度，并支持状态快照与 ABI 调用执行。
 type TokenState struct {
-	mu         sync.RWMutex
-	tokens     map[types.Address]*TokenInfo
-	balances   map[TokenBalanceKey]*big.Int
-	allowances map[TokenAllowanceKey]*big.Int
+	mu         sync.RWMutex                   // 读写锁，保证并发查询与状态更新安全
+	tokens     map[types.Address]*TokenInfo   // 合约地址 -> 代币信息
+	balances   map[TokenBalanceKey]*big.Int   // (代币, 持有人) -> 余额
+	allowances map[TokenAllowanceKey]*big.Int // (代币, 拥有者, 被授权人) -> 授权额度
 }
 
+// NewTokenState 创建并返回一个空的 TokenState 实例。
 func NewTokenState() *TokenState {
 	return &TokenState{
 		tokens:     make(map[types.Address]*TokenInfo),
@@ -49,6 +54,7 @@ func NewTokenState() *TokenState {
 	}
 }
 
+// cloneTokenInfo 返回 TokenInfo 的深拷贝副本，避免共享 TotalSupply 指针。
 func cloneTokenInfo(t TokenInfo) TokenInfo {
 	sup := big.NewInt(0)
 	if t.TotalSupply != nil {
@@ -58,6 +64,7 @@ func cloneTokenInfo(t TokenInfo) TokenInfo {
 	return t
 }
 
+// GetToken 根据代币合约地址查询代币元数据副本；若合约不存在则返回 false。
 func (ts *TokenState) GetToken(addr types.Address) (TokenInfo, bool) {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -69,6 +76,7 @@ func (ts *TokenState) GetToken(addr types.Address) (TokenInfo, bool) {
 	return cloneTokenInfo(*t), true
 }
 
+// ListTokens 返回链上所有已创建代币列表（按创建区块高度升序、同高度按地址字典序排列）。
 func (ts *TokenState) ListTokens() []TokenInfo {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -86,6 +94,7 @@ func (ts *TokenState) ListTokens() []TokenInfo {
 	return out
 }
 
+// IsTokenContract 判断指定地址是否为已注册的 ERC-20 代币合约地址。
 func (ts *TokenState) IsTokenContract(addr types.Address) bool {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -93,6 +102,7 @@ func (ts *TokenState) IsTokenContract(addr types.Address) bool {
 	return ok
 }
 
+// BalanceOf 查询指定账户在指定 ERC-20 代币合约中的余额副本。
 func (ts *TokenState) BalanceOf(token, owner types.Address) *big.Int {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -103,6 +113,7 @@ func (ts *TokenState) BalanceOf(token, owner types.Address) *big.Int {
 	return new(big.Int).Set(v)
 }
 
+// BalancesForOwner 查询某个地址名下所有余额大于 0 的 ERC-20 代币及其余额列表（按 Symbol 排序）。
 func (ts *TokenState) BalancesForOwner(owner types.Address) []struct {
 	Token   TokenInfo
 	Balance *big.Int
@@ -132,6 +143,7 @@ func (ts *TokenState) BalancesForOwner(owner types.Address) []struct {
 	return out
 }
 
+// Allowance 查询 owner 授予 spender 的可支配代币额度副本。
 func (ts *TokenState) Allowance(token, owner, spender types.Address) *big.Int {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -142,6 +154,8 @@ func (ts *TokenState) Allowance(token, owner, spender types.Address) *big.Int {
 	return new(big.Int).Set(v)
 }
 
+// CreateToken 校验代币参数（名称、符号唯一性、非保留字 DUAN、小数位与正总发行量），
+// 注册新代币并将全部初始供应量分配给创建者 Creator。
 func (ts *TokenState) CreateToken(info TokenInfo) error {
 	info.Name = strings.TrimSpace(info.Name)
 	info.Symbol = strings.TrimSpace(info.Symbol)
@@ -178,6 +192,7 @@ func (ts *TokenState) CreateToken(info TokenInfo) error {
 	return nil
 }
 
+// Transfer 执行 ERC-20 代币直接转账（from -> to），扣减发送方余额并增加接收方余额。
 func (ts *TokenState) Transfer(token, from, to types.Address, amount *big.Int) error {
 	if amount == nil || amount.Sign() < 0 {
 		return errors.New("negative token transfer amount")
@@ -207,6 +222,7 @@ func (ts *TokenState) Transfer(token, from, to types.Address, amount *big.Int) e
 	return nil
 }
 
+// Approve 设置 owner 允许 spender 消费的指定代币最大额度。
 func (ts *TokenState) Approve(token, owner, spender types.Address, amount *big.Int) error {
 	if amount == nil || amount.Sign() < 0 {
 		return errors.New("negative approval amount")
@@ -221,6 +237,7 @@ func (ts *TokenState) Approve(token, owner, spender types.Address, amount *big.I
 	return nil
 }
 
+// TransferFrom 执行 ERC-20 代理转账：校验并扣减 spender 对 from 的授权额度及 from 的代币余额，并转入 to。
 func (ts *TokenState) TransferFrom(token, spender, from, to types.Address, amount *big.Int) error {
 	if amount == nil || amount.Sign() < 0 {
 		return errors.New("negative token transfer amount")
@@ -262,12 +279,14 @@ func (ts *TokenState) TransferFrom(token, spender, from, to types.Address, amoun
 	return nil
 }
 
+// tokenStateSnapshot 保存 TokenState 的完整深拷贝快照，用于交易回滚。
 type tokenStateSnapshot struct {
-	tokens     map[types.Address]*TokenInfo
-	balances   map[TokenBalanceKey]*big.Int
-	allowances map[TokenAllowanceKey]*big.Int
+	tokens     map[types.Address]*TokenInfo   // 代币元数据快照
+	balances   map[TokenBalanceKey]*big.Int   // 代币余额快照
+	allowances map[TokenAllowanceKey]*big.Int // 代币授权额度快照
 }
 
+// Snapshot 生成当前代币状态的深拷贝快照。
 func (ts *TokenState) Snapshot() tokenStateSnapshot {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
@@ -292,6 +311,7 @@ func (ts *TokenState) Snapshot() tokenStateSnapshot {
 	}
 }
 
+// Restore 从先前保存的快照完整恢复代币状态。
 func (ts *TokenState) Restore(s tokenStateSnapshot) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -301,6 +321,39 @@ func (ts *TokenState) Restore(s tokenStateSnapshot) {
 	ts.allowances = s.allowances
 }
 
+// ExportState 导出当前代币元数据、余额和授权额度的深拷贝映射，供链重组与全量持久化使用。
+func (ts *TokenState) ExportState() (map[types.Address]*TokenInfo, map[TokenBalanceKey]*big.Int, map[TokenAllowanceKey]*big.Int) {
+	s := ts.Snapshot()
+	return s.tokens, s.balances, s.allowances
+}
+
+// WithReadLock 在持有只读锁期间将底层代币状态映射传递给回调 fn（用于零拷贝状态根计算，回调内严禁修改映射）。
+func (ts *TokenState) WithReadLock(fn func(tokens map[types.Address]*TokenInfo, balances map[TokenBalanceKey]*big.Int, allowances map[TokenAllowanceKey]*big.Int)) {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	fn(ts.tokens, ts.balances, ts.allowances)
+}
+
+// AllOwners 返回所有持有任意正数 ERC-20 代币余额的唯一钱包地址列表。
+func (ts *TokenState) AllOwners() []types.Address {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	seen := make(map[types.Address]struct{})
+	out := make([]types.Address, 0)
+	for k, bal := range ts.balances {
+		if bal == nil || bal.Sign() <= 0 || k.Owner.IsZero() {
+			continue
+		}
+		if _, exists := seen[k.Owner]; exists {
+			continue
+		}
+		seen[k.Owner] = struct{}{}
+		out = append(out, k.Owner)
+	}
+	return out
+}
+
+// Load 从磁盘加载的映射表直接初始化代币状态（通常在节点启动恢复阶段调用）。
 func (ts *TokenState) Load(tokens map[types.Address]*TokenInfo, balances map[TokenBalanceKey]*big.Int, allowances map[TokenAllowanceKey]*big.Int) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -322,7 +375,8 @@ func (ts *TokenState) Load(tokens map[types.Address]*TokenInfo, balances map[Tok
 	}
 }
 
-// SimulateEthCall serves read-only ERC-20 ABI queries from MetaMask and web clients.
+// SimulateEthCall 处理来自 MetaMask 与 Web 客户端的只读 eth_call ERC-20 ABI 查询
+// （支持 name、symbol、decimals、totalSupply、balanceOf、allowance）。
 func (ts *TokenState) SimulateEthCall(to types.Address, data []byte) ([]byte, error) {
 	if len(data) < 4 {
 		return nil, nil
@@ -369,7 +423,8 @@ func (ts *TokenState) SimulateEthCall(to types.Address, data []byte) ([]byte, er
 	}
 }
 
-// ExecuteFactoryCall handles createToken(name, symbol, decimals, totalSupply) sent to TokenFactoryAddress.
+// ExecuteFactoryCall 处理发往系统代币工厂合约 TokenFactoryAddress 的 createToken 调用，
+// 确定性派生新代币地址、创建代币并返回标准 Transfer(0 -> creator) 与 TokenCreated 事件日志。
 func (ts *TokenState) ExecuteFactoryCall(
 	sender types.Address,
 	nonce uint64,
@@ -430,7 +485,8 @@ func (ts *TokenState) ExecuteFactoryCall(
 	return info, logs, nil
 }
 
-// ExecuteERC20Call handles state-changing ERC-20 transactions sent to a token contract address.
+// ExecuteERC20Call 处理发往已存在 ERC-20 代币合约的状态修改调用
+// （transfer、approve、transferFrom），返回操作类型、人类可读摘要与对应以太坊日志。
 func (ts *TokenState) ExecuteERC20Call(
 	tokenAddr, sender types.Address,
 	data []byte,
@@ -532,12 +588,14 @@ func (ts *TokenState) ExecuteERC20Call(
 	}
 }
 
+// addressToTopic 将 20 字节地址左补 12 字节零填充为 32 字节以太坊日志索引 Topic。
 func addressToTopic(a types.Address) types.Hash {
 	var h types.Hash
 	copy(h[12:], a[:])
 	return h
 }
 
+// formatTokenUnits 将带精度放大的整数代币数量格式化为人类可读的小数字符串（去除末尾多余零）。
 func formatTokenUnits(amount *big.Int, decimals uint8) string {
 	if amount == nil {
 		return "0"

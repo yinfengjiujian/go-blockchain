@@ -2,5 +2,6 @@
 testnet/
 data/
 dist/
+bin/
 .DS_Store
 *.png

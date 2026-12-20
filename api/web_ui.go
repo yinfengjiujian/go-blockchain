@@ -7,8 +7,10 @@ import (
 	"github.com/yinfengjiujian/blockChain/core"
 )
 
+// explorerWebHTML 缓存初始化完成的区块浏览器与 MetaMask 钱包前端页面 HTML 字符串。
 var explorerWebHTML = buildExplorerWebHTML()
 
+// buildExplorerWebHTML 动态生成并注入 TokenFactory 与 ERC-20 transfer 4 字节函数选择器的单页应用 HTML 模板。
 func buildExplorerWebHTML() string {
 	selCreateToken := "0x" + hex.EncodeToString(core.SelCreateToken[:])
 	selTransfer := "0x" + hex.EncodeToString(core.SelTransfer[:])
@@ -78,7 +80,7 @@ func buildExplorerWebHTML() string {
     .container { max-width: 1240px; margin: 20px auto; padding: 0 20px 40px; }
     .stats {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 12px;
       margin-bottom: 18px;
     }
@@ -188,6 +190,10 @@ func buildExplorerWebHTML() string {
         <div class="stat-value" id="statTokens">0</div>
       </div>
       <div class="stat-card">
+        <div class="stat-label">朋友钱包 / 领水次数</div>
+        <div class="stat-value" id="statUsers">-</div>
+      </div>
+      <div class="stat-card">
         <div class="stat-label">当前连接节点</div>
         <div class="stat-value mono" id="statNode" style="font-size:13px;">-</div>
       </div>
@@ -264,8 +270,21 @@ func buildExplorerWebHTML() string {
     </div>
 
     <div class="card">
-      <h2>最新区块实时列表 <span class="mono" style="color:var(--muted);font-weight:400;">每 2 秒自动刷新</span></h2>
+      <h2>最新链上交易 <span class="mono" style="color:var(--muted);font-weight:400;">实时展示最近 12 笔真实上链交易</span></h2>
       <table>
+        <thead><tr><th>区块</th><th>时间</th><th>发送方 → 接收方</th><th>摘要</th><th>状态</th></tr></thead>
+        <tbody id="recentTxTable"><tr><td colspan="5" style="color:var(--muted);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <h2 style="margin:0;">最新区块实时列表 <span class="mono" style="color:var(--muted);font-weight:400;">每 2 秒自动刷新</span></h2>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:13px;color:var(--muted);">
+          <input type="checkbox" id="chkNonEmpty" style="width:auto;margin:0;" /> 仅看有交易区块
+        </label>
+      </div>
+      <table style="margin-top:10px;">
         <thead><tr><th>高度</th><th>区块哈希</th><th>验证者</th><th>交易数</th><th>摘要</th></tr></thead>
         <tbody id="blockTable"></tbody>
       </table>
@@ -277,6 +296,8 @@ func buildExplorerWebHTML() string {
     const SEL_TRANSFER = "__SEL_TRANSFER__";
     let statusCache = null;
     let currentAccount = null;
+    let lastUsersFetch = 0;
+    let lastRecentTxs = [];
 
     document.getElementById('rpcBadge').textContent = 'RPC: ' + window.location.origin;
 
@@ -587,21 +608,91 @@ func buildExplorerWebHTML() string {
       document.getElementById('myAssets').innerHTML = html;
     }
 
+    function formatShortTime(tsNs) {
+      if (!tsNs) return '-';
+      const d = new Date(tsNs / 1e6);
+      const pad = n => String(n).padStart(2, '0');
+      return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+
+    function renderBlocksTable(blocks) {
+      const onlyNonEmpty = document.getElementById('chkNonEmpty').checked;
+      let rows = blocks;
+      if (onlyNonEmpty) {
+        const grouped = new Map();
+        for (const tx of lastRecentTxs) {
+          if (!grouped.has(tx.blockHeight)) {
+            grouped.set(tx.blockHeight, {
+              Height: tx.blockHeight,
+              Hash: tx.blockHash || '',
+              Validator: '',
+              TxResponse: { TxCount: 0 },
+              transactions: []
+            });
+          }
+          const g = grouped.get(tx.blockHeight);
+          g.TxResponse.TxCount++;
+          g.transactions.push({ hash: tx.hash, summary: tx.summary, isDemo: tx.isDemo });
+        }
+        rows = [...grouped.values()].sort((a, b) => b.Height - a.Height).slice(0, 12);
+      }
+      document.getElementById('blockTable').innerHTML = rows.length === 0
+        ? '<tr><td colspan="5" style="color:var(--muted);">暂无含交易区块</td></tr>'
+        : rows.map(b => {
+            const summary = (b.transactions && b.transactions.length > 0)
+              ? b.transactions.map(tx => '<a class="link mono" onclick="inspectTx(\'' + tx.hash + '\')">' + (tx.summary || tx.hash.slice(0, 12)) + '</a>' + (tx.isDemo ? ' <span class="badge" style="font-size:10px;padding:1px 5px;">DEMO</span>' : '')).join('<br/>')
+              : '<span style="color:var(--muted);">空块</span>';
+            const hashCell = b.Hash ? (b.Hash.slice(0, 16) + '...') : '-';
+            const valCell = b.Validator ? (b.Validator.slice(0, 12) + '...') : '-';
+            return '<tr>' +
+              '<td><a class="link" onclick="inspectBlock(' + b.Height + ')">#' + b.Height + '</a></td>' +
+              '<td class="mono">' + hashCell + '</td>' +
+              '<td class="mono">' + valCell + '</td>' +
+              '<td>' + b.TxResponse.TxCount + '</td>' +
+              '<td>' + summary + '</td>' +
+            '</tr>';
+          }).join('');
+    }
+
     async function refreshAll() {
       try {
-        const [stRes, blksRes, tokRes] = await Promise.all([
+        const [stRes, blksRes, tokRes, txRes] = await Promise.all([
           fetch('/status'),
           fetch('/blocks?limit=12'),
-          fetch('/tokens')
+          fetch('/tokens'),
+          fetch('/txs/recent?limit=12')
         ]);
         statusCache = await stRes.json();
         const blocks = await blksRes.json();
         const tokens = await tokRes.json();
+        lastRecentTxs = txRes.ok ? await txRes.json() : [];
+
+        if (Date.now() - lastUsersFetch > 10000) {
+          lastUsersFetch = Date.now();
+          fetch('/stats/users').then(r => r.ok ? r.json() : null).then(u => {
+            if (u) document.getElementById('statUsers').textContent = u.totalUsers + ' / ' + u.totalFaucetClaims;
+          }).catch(() => {});
+        }
 
         document.getElementById('chainBadge').textContent = 'ChainID: ' + statusCache.chainId;
         document.getElementById('statHeight').textContent = '#' + statusCache.height;
         document.getElementById('statTokens').textContent = tokens.length;
         document.getElementById('statNode').textContent = statusCache.nodeId + ' (' + statusCache.validators.length + ' validators)';
+
+        document.getElementById('recentTxTable').innerHTML = lastRecentTxs.length === 0
+          ? '<tr><td colspan="5" style="color:var(--muted);">暂无链上交易</td></tr>'
+          : lastRecentTxs.map(tx => {
+              const fromShort = tx.from ? (tx.from.slice(0, 8) + '...' + tx.from.slice(-4)) : '-';
+              const toShort = tx.to ? (tx.to.slice(0, 8) + '...' + tx.to.slice(-4)) : '-';
+              const demoBadge = tx.isDemo ? ' <span class="badge" style="font-size:10px;padding:1px 5px;">DEMO</span>' : '';
+              return '<tr>' +
+                '<td><a class="link" onclick="inspectBlock(' + tx.blockHeight + ')">#' + tx.blockHeight + '</a></td>' +
+                '<td class="mono" style="color:var(--muted);">' + formatShortTime(tx.timestamp) + '</td>' +
+                '<td class="mono"><a class="link" onclick="inspectAddress(\'' + tx.from + '\')">' + fromShort + '</a> → <a class="link" onclick="inspectAddress(\'' + tx.to + '\')">' + toShort + '</a></td>' +
+                '<td><a class="link mono" onclick="inspectTx(\'' + tx.hash + '\')">' + (tx.summary || tx.kind) + '</a>' + demoBadge + '</td>' +
+                '<td>' + (tx.success ? '<span style="color:#34d399;">成功</span>' : '<span style="color:#f87171;">失败</span>') + '</td>' +
+              '</tr>';
+            }).join('');
 
         const sel = document.getElementById('txAsset');
         const prevVal = sel.value;
@@ -618,24 +709,18 @@ func buildExplorerWebHTML() string {
               '<td><button onclick="watchToken(\'' + t.address + '\',\'' + t.symbol + '\',' + t.decimals + ')">导入 MetaMask</button></td>' +
             '</tr>').join('');
 
-        document.getElementById('blockTable').innerHTML = blocks.map(b => {
-          const summary = (b.transactions && b.transactions.length > 0)
-            ? b.transactions.map(tx => '<a class="link mono" onclick="inspectTx(\'' + tx.hash + '\')">' + (tx.summary || tx.hash.slice(0, 12)) + '</a>').join('<br/>')
-            : '<span style="color:var(--muted);">空块</span>';
-          return '<tr>' +
-            '<td><a class="link" onclick="inspectBlock(' + b.Height + ')">#' + b.Height + '</a></td>' +
-            '<td class="mono">' + b.Hash.slice(0, 16) + '...</td>' +
-            '<td class="mono">' + b.Validator.slice(0, 12) + '...</td>' +
-            '<td>' + b.TxResponse.TxCount + '</td>' +
-            '<td>' + summary + '</td>' +
-          '</tr>';
-        }).join('');
+        window.__lastBlocks = blocks;
+        renderBlocksTable(blocks);
 
         await refreshAccountPanel();
       } catch (e) {
         console.error(e);
       }
     }
+
+    document.getElementById('chkNonEmpty').addEventListener('change', () => {
+      renderBlocksTable(window.__lastBlocks || []);
+    });
 
     document.getElementById('btnAddChain').onclick = addNetworkToMetaMask;
     document.getElementById('btnConnect').onclick = connectMetaMask;

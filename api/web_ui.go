@@ -176,6 +176,7 @@ func buildExplorerWebHTML() string {
   </header>
 
   <div class="container">
+    <div id="walletBanner" class="msg" style="margin-bottom:14px;display:none;line-height:1.6;"></div>
     <div class="stats">
       <div class="stat-card">
         <div class="stat-label">最新区块高度 (持续出块)</div>
@@ -270,7 +271,7 @@ func buildExplorerWebHTML() string {
     </div>
 
     <div class="card">
-      <h2>最新链上交易 <span class="mono" style="color:var(--muted);font-weight:400;">实时展示最近 12 笔真实上链交易</span></h2>
+      <h2>最新链上交易 <span class="mono" style="color:var(--muted);font-weight:400;">最多显示 3 笔最新 DEMO，其余优先保留真实交易</span></h2>
       <table>
         <thead><tr><th>区块</th><th>时间</th><th>发送方 → 接收方</th><th>摘要</th><th>状态</th></tr></thead>
         <tbody id="recentTxTable"><tr><td colspan="5" style="color:var(--muted);">加载中...</td></tr></tbody>
@@ -359,36 +360,172 @@ func buildExplorerWebHTML() string {
       el.textContent = text;
     }
 
-    async function addNetworkToMetaMask() {
-      if (!window.ethereum) return alert('请先安装 MetaMask 浏览器扩展');
-      if (!statusCache) await refreshAll();
+    const eip6963Providers = [];
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('eip6963:announceProvider', (event) => {
+        if (event && event.detail && event.detail.provider) {
+          const exists = eip6963Providers.some(p => p.info && event.detail.info && p.info.uuid === event.detail.info.uuid);
+          if (!exists) eip6963Providers.push(event.detail);
+        }
+      });
+      try { window.dispatchEvent(new Event('eip6963:requestProvider')); } catch (_) {}
+    }
+
+    function getMetaMaskProvider() {
+      // 优先通过 EIP-6963 精确匹配真正的 MetaMask（rdns: io.metamask），避免多钱包扩展抢占 window.ethereum
+      const exact = eip6963Providers.find(p => p.info && p.info.rdns && p.info.rdns.toLowerCase().includes('metamask'));
+      if (exact && exact.provider) return exact.provider;
+      if (!window.ethereum) return null;
+      if (Array.isArray(window.ethereum.providers) && window.ethereum.providers.length > 0) {
+        return window.ethereum.providers.find(p => p.isMetaMask) || window.ethereum.providers[0];
+      }
+      return window.ethereum;
+    }
+
+    function showWalletBanner(html, isErr) {
+      const el = document.getElementById('walletBanner');
+      if (!el) return;
+      el.style.display = 'block';
+      el.className = 'msg show ' + (isErr ? 'err' : 'ok');
+      el.innerHTML = html + ' <a class="link" style="margin-left:10px;font-size:12px;" onclick="document.getElementById(\'walletBanner\').style.display=\'none\'">关闭</a>';
+    }
+
+    function hideWalletBanner() {
+      const el = document.getElementById('walletBanner');
+      if (el) el.style.display = 'none';
+    }
+
+    function withTimeout(promise, ms, errCode) {
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => {
+          const err = new Error('WALLET_TIMEOUT');
+          err.code = errCode || 'WALLET_TIMEOUT';
+          reject(err);
+        }, ms))
+      ]);
+    }
+
+    function manualNetworkHint() {
+      const cid = statusCache ? statusCache.chainId : 13370;
+      const sym = statusCache ? statusCache.nativeSymbol : 'DUAN';
+      const cname = statusCache ? statusCache.chainName : 'duanBlock Testnet';
+      return '<br/><span class="mono" style="font-size:12px;">手动添加参数：名称 ' + cname + ' · RPC ' + window.location.origin + ' · ChainID ' + cid + ' · 符号 ' + sym + '</span>';
+    }
+
+    async function ensureChainOnMetaMask(eth) {
+      if (!statusCache) {
+        const stRes = await fetch('/status');
+        statusCache = await stRes.json();
+      }
       const chainHex = '0x' + statusCache.chainId.toString(16);
       try {
-        await window.ethereum.request({
-          method: 'wallet_addEthereumChain',
-          params: [{
-            chainId: chainHex,
-            chainName: statusCache.chainName,
-            rpcUrls: [window.location.origin],
-            nativeCurrency: { name: statusCache.nativeSymbol, symbol: statusCache.nativeSymbol, decimals: 18 }
-          }]
-        });
+        const curChain = await withTimeout(eth.request({ method: 'eth_chainId' }), 4000);
+        if (curChain && curChain.toLowerCase() === chainHex.toLowerCase()) return;
+      } catch (_) {}
+      try {
+        await withTimeout(eth.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: chainHex }]
+        }), 10000);
+      } catch (swErr) {
+        if (swErr && (swErr.code === 4902 || swErr.code === -32603 || /unrecognized chain/i.test(swErr.message || ''))) {
+          await withTimeout(eth.request({
+            method: 'wallet_addEthereumChain',
+            params: [{
+              chainId: chainHex,
+              chainName: statusCache.chainName,
+              rpcUrls: [window.location.origin],
+              nativeCurrency: { name: statusCache.nativeSymbol, symbol: statusCache.nativeSymbol, decimals: 18 }
+            }]
+          }), 10000);
+        } else {
+          throw swErr;
+        }
+      }
+    }
+
+    async function addNetworkToMetaMask() {
+      const eth = getMetaMaskProvider();
+      if (!eth) {
+        showWalletBanner('未检测到 MetaMask 扩展。请先安装 MetaMask（<a class="link" href="https://metamask.io/download/" target="_blank">metamask.io/download</a>）后再刷新页面。', true);
+        return;
+      }
+      showWalletBanner('正在唤醒 MetaMask 添加/切换测试网… 若 3 秒内未弹出，请点击浏览器右上角狐狸图标（或拼图图标 → MetaMask）确认。' + manualNetworkHint(), false);
+      try {
+        await ensureChainOnMetaMask(eth);
+        showWalletBanner('网络已就绪（ChainID 13370）。', false);
       } catch (e) {
-        alert('添加网络失败: ' + (e.message || e));
+        if (e && e.code === 'WALLET_TIMEOUT') {
+          showWalletBanner('MetaMask 超过 10 秒没有响应，请手动打开右上角狐狸图标查看是否锁着或有旧弹窗；若无弹窗，请在 chrome://extensions 中关闭再开启一次 MetaMask 后刷新页面。' + manualNetworkHint(), true);
+        } else {
+          showWalletBanner('添加/切换网络失败：' + ((e && e.message) || e) + manualNetworkHint(), true);
+        }
       }
     }
 
     async function connectMetaMask() {
-      if (!window.ethereum) return alert('请先安装 MetaMask 浏览器扩展');
+      const eth = getMetaMaskProvider();
+      if (!eth) {
+        showWalletBanner('未检测到 MetaMask 扩展。桌面端请先安装 Chrome/Edge 版 MetaMask（<a class="link" href="https://metamask.io/download/" target="_blank">metamask.io/download</a>）；手机端请在 MetaMask App 内置浏览器中打开本页。', true);
+        return;
+      }
+      const statusEl = document.getElementById('walletStatus');
+      const btn = document.getElementById('btnConnect');
+
+      // 若钱包已授权连接，不重复阻塞弹窗，直接检查网络并给出清晰提示
+      if (currentAccount) {
+        const short = currentAccount.slice(0, 6) + '...' + currentAccount.slice(-4);
+        btn.disabled = true;
+        btn.textContent = '检查网络中...';
+        showWalletBanner('已连接钱包 <b>' + short + '</b>，正在检查当前网络是否为 ChainID 13370… 如需切换账户，请点右上角 MetaMask 狐狸图标操作。', false);
+        try {
+          await ensureChainOnMetaMask(eth);
+          showWalletBanner('钱包 <b>' + short + '</b> 已连接且网络已就绪（ChainID 13370），可以直接领水、转账或发币！如需换号请在右上角 MetaMask 中切换。', false);
+        } catch (netErr) {
+          showWalletBanner('钱包 <b>' + short + '</b> 已连接，但自动切换网络未完成（' + ((netErr && netErr.message) || netErr) + '）。' + manualNetworkHint(), true);
+        } finally {
+          btn.disabled = false;
+          setConnectedAccount(currentAccount);
+        }
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = '等待钱包授权...';
+      statusEl.textContent = '请在右上角 MetaMask 弹窗中确认';
+      showWalletBanner('已向钱包发送连接请求，请在弹出的 MetaMask 窗口中输密码或点击连接。<b>如果没有自动弹出</b>：① 点右上角狐狸图标；② 检查是否被当前窗口遮挡；③ 如仍无反应，在 chrome://extensions 把 MetaMask 开关一次再刷新本页。', false);
       try {
-        await addNetworkToMetaMask();
-        const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-        currentAccount = accounts[0];
-        document.getElementById('walletStatus').textContent = currentAccount;
-        document.getElementById('btnFaucet').style.display = 'inline-block';
+        // 先请求账户授权，并设置 8 秒超时兜底，避免扩展假死时按钮永久无响应
+        const accounts = await withTimeout(eth.request({ method: 'eth_requestAccounts' }), 8000);
+        if (!accounts || accounts.length === 0) {
+          throw new Error('未获取到钱包账户，请在 MetaMask 中解锁后重试');
+        }
+        setConnectedAccount(accounts[0]);
+        btn.textContent = '检查网络中...';
+        showWalletBanner('钱包已连接（' + accounts[0].slice(0, 6) + '...' + accounts[0].slice(-4) + '），正在检查/切换到 ChainID 13370…', false);
+        try {
+          await ensureChainOnMetaMask(eth);
+          hideWalletBanner();
+        } catch (netErr) {
+          showWalletBanner('钱包已连接，但自动切换网络未完成。请点击「1. 添加网络到 MetaMask」或在钱包内手动添加：' + manualNetworkHint(), true);
+          console.warn('switch/add chain failed:', netErr);
+        }
         await refreshAccountPanel();
       } catch (e) {
-        alert('连接失败: ' + (e.message || e));
+        statusEl.textContent = '未连接钱包';
+        if (e && e.code === 'WALLET_TIMEOUT') {
+          showWalletBanner('<b>MetaMask 8 秒内未响应</b>，最常见原因：① 钱包锁着或有旧授权弹窗挂在右上角狐狸图标里；② 扩展后台假死（去 <b>chrome://extensions</b> 把 MetaMask 关一下再开，再按 Cmd+Shift+R 刷新页面）；③ 多钱包扩展冲突。也可以先手动点右上角狐狸图标解锁后再重试。' + manualNetworkHint(), true);
+        } else if (e && e.code === -32002) {
+          showWalletBanner('<b>MetaMask 已有待处理的请求</b>，请直接点击浏览器右上角的狐狸图标完成授权或取消旧弹窗后重试。', true);
+        } else if (e && e.code === 4001) {
+          showWalletBanner('你已取消本次连接请求。', true);
+        } else {
+          showWalletBanner('连接失败：' + ((e && e.message) || e) + manualNetworkHint(), true);
+        }
+      } finally {
+        btn.disabled = false;
+        setConnectedAccount(currentAccount);
       }
     }
 
@@ -451,7 +588,7 @@ func buildExplorerWebHTML() string {
           };
         }
 
-        const txHash = await window.ethereum.request({
+        const txHash = await getMetaMaskProvider().request({
           method: 'eth_sendTransaction',
           params: [txParams]
         });
@@ -472,7 +609,7 @@ func buildExplorerWebHTML() string {
         const supplyWei = parseUnits(supplyStr, decimals);
         const data = encodeCreateTokenData(name, symbol, decimals, supplyWei);
 
-        const txHash = await window.ethereum.request({
+        const txHash = await getMetaMaskProvider().request({
           method: 'eth_sendTransaction',
           params: [{
             from: currentAccount,
@@ -490,9 +627,10 @@ func buildExplorerWebHTML() string {
     }
 
     async function watchToken(addr, symbol, decimals) {
-      if (!window.ethereum) return;
+      const eth = getMetaMaskProvider();
+      if (!eth) return;
       try {
-        await window.ethereum.request({
+        await eth.request({
           method: 'wallet_watchAsset',
           params: {
             type: 'ERC20',
@@ -660,12 +798,13 @@ func buildExplorerWebHTML() string {
           fetch('/status'),
           fetch('/blocks?limit=12'),
           fetch('/tokens'),
-          fetch('/txs/recent?limit=12')
+          fetch('/txs/recent?limit=15&maxDemo=3')
         ]);
         statusCache = await stRes.json();
         const blocks = await blksRes.json();
         const tokens = await tokRes.json();
-        lastRecentTxs = txRes.ok ? await txRes.json() : [];
+        const txData = txRes.ok ? await txRes.json() : [];
+        lastRecentTxs = Array.isArray(txData) ? txData : [];
 
         if (Date.now() - lastUsersFetch > 10000) {
           lastUsersFetch = Date.now();
@@ -732,16 +871,29 @@ func buildExplorerWebHTML() string {
 
     function setConnectedAccount(addr) {
       currentAccount = addr || null;
-      document.getElementById('walletStatus').textContent = currentAccount || '未连接钱包';
+      const statusEl = document.getElementById('walletStatus');
+      const btn = document.getElementById('btnConnect');
+      if (currentAccount) {
+        statusEl.textContent = currentAccount.slice(0, 6) + '...' + currentAccount.slice(-4);
+        statusEl.title = currentAccount;
+        btn.textContent = '已连接 ✓';
+        btn.className = 'success';
+      } else {
+        statusEl.textContent = '未连接钱包';
+        statusEl.title = '';
+        btn.textContent = '2. 连接 MetaMask';
+        btn.className = 'primary';
+      }
       document.getElementById('btnFaucet').style.display = currentAccount ? 'inline-block' : 'none';
       if (currentAccount) refreshAccountPanel();
     }
 
-    if (window.ethereum) {
-      window.ethereum.request({ method: 'eth_accounts' }).then((accs) => {
+    const mmProvider = getMetaMaskProvider();
+    if (mmProvider) {
+      mmProvider.request({ method: 'eth_accounts' }).then((accs) => {
         if (accs && accs.length > 0) setConnectedAccount(accs[0]);
       }).catch(() => {});
-      window.ethereum.on('accountsChanged', (accs) => {
+      mmProvider.on('accountsChanged', (accs) => {
         setConnectedAccount(accs[0]);
       });
     }

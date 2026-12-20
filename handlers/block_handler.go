@@ -476,8 +476,8 @@ func (bh *BlockHandler) collectKnownAddresses(bc *core.BlockChain) []types.Addre
 	return out
 }
 
-// HandleGetRecentTxs 处理 GET /txs/recent 请求，返回全链最近上链的交易列表（默认 15 条，最多 50 条），
-// 零额外磁盘占用，带 3 秒内存缓存以避免浏览器高频轮询重复扫描地址索引。
+// HandleGetRecentTxs 处理 GET /txs/recent 请求，返回全链最近上链的交易列表（默认 limit=15、最多 50 条）。
+// 默认通过 maxDemo=3 限制最多展示 3 笔最新 DEMO 交易，其余位置优先保留真实交易，防止演示流量覆盖真实朋友活动。
 func (bh *BlockHandler) HandleGetRecentTxs(context echo.Context) error {
 	limit := 15
 	if lStr := context.QueryParam("limit"); lStr != "" {
@@ -485,16 +485,37 @@ func (bh *BlockHandler) HandleGetRecentTxs(context echo.Context) error {
 			limit = v
 		}
 	}
+	maxDemo := 3
+	if dStr := context.QueryParam("maxDemo"); dStr != "" {
+		if v, err := strconv.Atoi(dStr); err == nil && v >= 0 && v <= 50 {
+			maxDemo = v
+		}
+	}
+
+	filterRecent := func(all []TxDetailResponse) []TxDetailResponse {
+		out := make([]TxDetailResponse, 0, limit)
+		demoCount := 0
+		for _, item := range all {
+			if item.IsDemo {
+				if demoCount >= maxDemo {
+					continue
+				}
+				demoCount++
+			}
+			out = append(out, item)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
 
 	now := time.Now()
 	bh.recentMu.Lock()
 	if now.Sub(bh.recentCachedAt) < 3*time.Second && bh.recentCachedItems != nil {
 		cached := bh.recentCachedItems
 		bh.recentMu.Unlock()
-		if len(cached) > limit {
-			cached = cached[:limit]
-		}
-		return context.JSON(http.StatusOK, cached)
+		return context.JSON(http.StatusOK, filterRecent(cached))
 	}
 	bh.recentMu.Unlock()
 
@@ -507,8 +528,10 @@ func (bh *BlockHandler) HandleGetRecentTxs(context echo.Context) error {
 		hash   types.Hash
 		height uint32
 		index  uint32
+		isDemo bool
 	}
-	ordered := make([]txOrder, 0, 64)
+	realOrdered := make([]txOrder, 0, 64)
+	demoOrdered := make([]txOrder, 0, 16)
 	for _, addr := range addrs {
 		hashes := bc.GetAddressTxHashes(addr)
 		start := 0
@@ -524,29 +547,47 @@ func (bh *BlockHandler) HandleGetRecentTxs(context echo.Context) error {
 			if !ok || rec == nil {
 				continue
 			}
-			ordered = append(ordered, txOrder{hash: h, height: rec.BlockHeight, index: rec.TxIndex})
+			entry := txOrder{hash: h, height: rec.BlockHeight, index: rec.TxIndex, isDemo: demoSet[rec.From]}
+			if entry.isDemo {
+				demoOrdered = append(demoOrdered, entry)
+			} else {
+				realOrdered = append(realOrdered, entry)
+			}
 		}
 	}
 
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].height != ordered[j].height {
-			return ordered[i].height > ordered[j].height
-		}
-		return ordered[i].index > ordered[j].index
-	})
-	if len(ordered) > 50 {
-		ordered = ordered[:50]
+	sortDesc := func(list []txOrder) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].height != list[j].height {
+				return list[i].height > list[j].height
+			}
+			return list[i].index > list[j].index
+		})
+	}
+	sortDesc(realOrdered)
+	sortDesc(demoOrdered)
+	if len(realOrdered) > 50 {
+		realOrdered = realOrdered[:50]
+	}
+	if len(demoOrdered) > 50 {
+		demoOrdered = demoOrdered[:50]
 	}
 
-	items := make([]TxDetailResponse, 0, len(ordered))
-	for _, entry := range ordered {
+	// 分开截断后再合并排序，确保即使 DEMO 交易量再大也永远不会把真实交易挤出缓存
+	merged := make([]txOrder, 0, len(realOrdered)+len(demoOrdered))
+	merged = append(merged, realOrdered...)
+	merged = append(merged, demoOrdered...)
+	sortDesc(merged)
+
+	items := make([]TxDetailResponse, 0, len(merged))
+	for _, entry := range merged {
 		tx, err := bh.service.GetTxByHash(entry.hash)
 		if err != nil {
 			continue
 		}
 		rec, _ := bh.service.GetTxReceipt(entry.hash)
 		detail := bh.buildTxDetail(tx, rec)
-		if demoSet[tx.From()] {
+		if entry.isDemo {
 			detail.IsDemo = true
 		}
 		items = append(items, detail)
@@ -557,10 +598,7 @@ func (bh *BlockHandler) HandleGetRecentTxs(context echo.Context) error {
 	bh.recentCachedAt = now
 	bh.recentMu.Unlock()
 
-	if len(items) > limit {
-		items = items[:limit]
-	}
-	return context.JSON(http.StatusOK, items)
+	return context.JSON(http.StatusOK, filterRecent(items))
 }
 
 // UserStatsItem 表示单个地址的链上使用摘要（用于 GET /stats/users 零额外磁盘占用查询）。

@@ -1,0 +1,10 @@
+.git
+.github
+bin/
+data/
+dist/
+testnet/
+.DS_Store
+*.png
+*.db
+*.log

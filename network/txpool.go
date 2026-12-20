@@ -1,6 +1,8 @@
 package network
 
 import (
+	"bytes"
+	"math/big"
 	"sort"
 	"sync"
 
@@ -121,16 +123,77 @@ func (p *TxPool) Contains(hash types.Hash) bool {
 	return p.all.Contains(hash)
 }
 
-// Pending 返回当前所有待打包交易的线程安全快照切片，按 Nonce 升序排列（相同 Nonce 按首次接收时间排序）。
+// Pending 返回当前所有待打包交易的线程安全快照切片。
+// 排序规则：同一发送方内部严格按 Nonce 升序排列（保证连续不跳号）；
+// 不同发送方之间优先挑选队头 GasPrice 更高的交易（相同 GasPrice 按首次接收时间升序）。
 func (p *TxPool) Pending() []*core.Transaction {
 	txs := p.pending.Copy()
-	sort.SliceStable(txs, func(i, j int) bool {
-		if txs[i].Nonce != txs[j].Nonce {
-			return txs[i].Nonce < txs[j].Nonce
-		}
-		return txs[i].FirstSeen() < txs[j].FirstSeen()
+	if len(txs) <= 1 {
+		return txs
+	}
+
+	bySender := make(map[types.Address][]*core.Transaction)
+	for _, tx := range txs {
+		sender := tx.From()
+		bySender[sender] = append(bySender[sender], tx)
+	}
+
+	senders := make([]types.Address, 0, len(bySender))
+	for sender, list := range bySender {
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].Nonce != list[j].Nonce {
+				return list[i].Nonce < list[j].Nonce
+			}
+			return list[i].FirstSeen() < list[j].FirstSeen()
+		})
+		senders = append(senders, sender)
+	}
+	// 先按地址排序以保证完全等价时的结果确定性
+	sort.Slice(senders, func(i, j int) bool {
+		return bytes.Compare(senders[i][:], senders[j][:]) < 0
 	})
-	return txs
+
+	heads := make([]int, len(senders))
+	out := make([]*core.Transaction, 0, len(txs))
+	for len(out) < len(txs) {
+		bestIdx := -1
+		var bestTx *core.Transaction
+		for i, sender := range senders {
+			h := heads[i]
+			list := bySender[sender]
+			if h >= len(list) {
+				continue
+			}
+			cand := list[h]
+			if bestIdx < 0 || txBeats(cand, bestTx) {
+				bestIdx = i
+				bestTx = cand
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		out = append(out, bestTx)
+		heads[bestIdx]++
+	}
+	return out
+}
+
+// txBeats 判断不同发送方的队头候选交易 a 是否应排在 b 之前：
+// GasPrice 更高者优先；若相同则首次接收时间更早者优先。
+func txBeats(a, b *core.Transaction) bool {
+	gpA := a.EffectiveGasPrice(nil)
+	gpB := b.EffectiveGasPrice(nil)
+	if gpA == nil {
+		gpA = big.NewInt(0)
+	}
+	if gpB == nil {
+		gpB = big.NewInt(0)
+	}
+	if c := gpA.Cmp(gpB); c != 0 {
+		return c > 0
+	}
+	return a.FirstSeen() < b.FirstSeen()
 }
 
 // ClearPending 清空所有待打包交易列表与发送方 Nonce 索引（保留 all 去重缓存）。

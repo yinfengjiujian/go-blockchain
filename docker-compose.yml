@@ -1,0 +1,132 @@
+name: duanblock-testnet
+
+services:
+  init:
+    build: .
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ ! -f /shared/genesis.json ]; then
+          /usr/local/bin/duanBlock --mode init --datadir /shared --validators 3 --block-time 5s
+        else
+          echo "Existing genesis.json found; skipping init."
+        fi
+    volumes:
+      - shared-config:/shared
+    restart: "no"
+
+  node0:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command:
+      - --mode
+      - node
+      - --id
+      - node0
+      - --listen
+      - :3000
+      - --api
+      - :9991
+      - --seeds
+      - node1:3001
+      - --genesis
+      - /shared/genesis.json
+      - --keyfile
+      - /shared/keys/validator-0.json
+      - --faucet-key
+      - /shared/keys/faucet.json
+      - --datadir
+      - /data
+    ports:
+      - "127.0.0.1:9991:9991"
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - shared-config:/shared:ro
+      - node0-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9991/status"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  node1:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command:
+      - --mode
+      - node
+      - --id
+      - node1
+      - --listen
+      - :3001
+      - --api
+      - :9992
+      - --seeds
+      - node2:3002
+      - --genesis
+      - /shared/genesis.json
+      - --keyfile
+      - /shared/keys/validator-1.json
+      - --datadir
+      - /data
+    ports:
+      - "127.0.0.1:9992:9992"
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - shared-config:/shared:ro
+      - node1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9992/status"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  node2:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command:
+      - --mode
+      - node
+      - --id
+      - node2
+      - --listen
+      - :3002
+      - --api
+      - :9993
+      - --seeds
+      - node0:3000
+      - --genesis
+      - /shared/genesis.json
+      - --keyfile
+      - /shared/keys/validator-2.json
+      - --datadir
+      - /data
+    ports:
+      - "127.0.0.1:9993:9993"
+      - "127.0.0.1:3002:3002"
+    volumes:
+      - shared-config:/shared:ro
+      - node2-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9993/status"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  shared-config:
+  node0-data:
+  node1-data:
+  node2-data:

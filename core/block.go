@@ -61,10 +61,10 @@ func (h *Header) Bytes() []byte {
 	return buf
 }
 
-// NewBlockFormPreHeader 根据上一区块的区块头与待打包交易列表构造一个新区块（未签名状态）。
+// NewBlockFromPrevHeader 根据上一区块的区块头与待打包交易列表构造一个新区块（未签名状态）。
 // 会自动递增高度、计算交易数据哈希 DataHash 并链接父区块哈希。
-// 注：保留原有函数名拼写（Form）以兼容现有调用方。
-func NewBlockFormPreHeader(prevHeader *Header, trs []*Transaction) (*Block, error) {
+// 注：生成 Version=1 区块头以兼容历史测试；正式出块请使用 BlockChain.BuildNextBlock（Version=2，含 StateRoot 与 ReceiptsRoot）。
+func NewBlockFromPrevHeader(prevHeader *Header, trs []*Transaction) (*Block, error) {
 	dataHash, err := CalculateDataHash(trs)
 	if err != nil {
 		return nil, err
@@ -77,6 +77,13 @@ func NewBlockFormPreHeader(prevHeader *Header, trs []*Transaction) (*Block, erro
 		Timestamp:     time.Now().UnixNano(),
 	}
 	return NewBlock(header, trs)
+}
+
+// NewBlockFormPreHeader 保留历史函数名拼写以兼容现有调用方，内部直接委托给 NewBlockFromPrevHeader。
+//
+// Deprecated: 请改用拼写正确的 NewBlockFromPrevHeader。
+func NewBlockFormPreHeader(prevHeader *Header, trs []*Transaction) (*Block, error) {
+	return NewBlockFromPrevHeader(prevHeader, trs)
 }
 
 // AddTransaction 向区块的交易列表中追加一笔交易。

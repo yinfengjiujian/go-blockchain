@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Vet, Test (-race), and Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod / go.sum
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -count=1 -race -cover ./...
+
+      - name: Build binary
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 go build -o ./bin/duanBlock .
+
+      - name: Validate Dockerfile and Compose config
+        run: docker compose config -q

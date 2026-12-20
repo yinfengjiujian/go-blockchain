@@ -12,7 +12,14 @@ var (
 	ErrBlockKnown = errors.New("block already known")
 	// ErrInvalidPrevHash 表示待验证区块的 PrevBlockHash 与本地父区块哈希不匹配（说明发生了链分叉）。
 	ErrInvalidPrevHash = errors.New("invalid previous block hash")
+	// ErrBlockTimestampInPast 表示待验证区块的时间戳早于父区块时间戳。
+	ErrBlockTimestampInPast = errors.New("block timestamp precedes parent block timestamp")
+	// ErrBlockTimestampInFuture 表示待验证区块的时间戳超过本地允许的最大未来时钟偏移。
+	ErrBlockTimestampInFuture = errors.New("block timestamp is too far in the future")
 )
+
+// MaxFutureBlockDrift 定义 PoA 区块验证时允许的最大未来时钟偏移（防止备选验证者伪造未来时间戳提前抢出块）。
+const MaxFutureBlockDrift = 15 * time.Second
 
 // Validator 定义区块共识与合法性验证接口。
 type Validator interface {
@@ -55,6 +62,14 @@ func (bv *BlockValidator) ValidateBlock(b *Block) error {
 	hash := BlockHasher{}.Hash(prevHeader)
 	if hash != b.PrevBlockHash {
 		return fmt.Errorf("%w: %s", ErrInvalidPrevHash, b.PrevBlockHash)
+	}
+
+	if b.Timestamp < prevHeader.Timestamp {
+		return fmt.Errorf("%w: block=%d parent=%d", ErrBlockTimestampInPast, b.Timestamp, prevHeader.Timestamp)
+	}
+	maxAllowedTS := time.Now().Add(MaxFutureBlockDrift).UnixNano()
+	if b.Timestamp > maxAllowedTS {
+		return fmt.Errorf("%w: block=%d maxAllowed=%d drift=%s", ErrBlockTimestampInFuture, b.Timestamp, maxAllowedTS, time.Duration(b.Timestamp-maxAllowedTS))
 	}
 
 	if err := b.Verify(); err != nil {

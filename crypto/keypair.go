@@ -3,7 +3,10 @@
 package crypto
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +20,7 @@ import (
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"github.com/yinfengjiujian/blockChain/types"
+	"golang.org/x/crypto/scrypt"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -131,6 +135,193 @@ func SaveKeyFile(path string, pk PrivateKey) error {
 		return err
 	}
 	return os.WriteFile(path, raw, 0o600)
+}
+
+// EncryptedKeyFile 实现兼容以太坊 Web3 Keystore V3 的加密密钥文件格式（scrypt + AES-128-CTR + Keccak-256 MAC）。
+type EncryptedKeyFile struct {
+	Version int                  `json:"version"`
+	Address string               `json:"address"`
+	Crypto  EncryptedKeyCryptoV3 `json:"crypto"`
+}
+
+// EncryptedKeyCryptoV3 描述 Keystore V3 加密参数与密文载荷。
+type EncryptedKeyCryptoV3 struct {
+	Cipher       string             `json:"cipher"`
+	CipherText   string             `json:"ciphertext"`
+	CipherParams KeyCipherParams    `json:"cipherparams"`
+	KDF          string             `json:"kdf"`
+	KDFParams    KeyScryptKDFParams `json:"kdfparams"`
+	MAC          string             `json:"mac"`
+}
+
+// KeyCipherParams 存储 AES-128-CTR 初始向量。
+type KeyCipherParams struct {
+	IV string `json:"iv"`
+}
+
+// KeyScryptKDFParams 存储 scrypt 密钥派生参数。
+type KeyScryptKDFParams struct {
+	DKLen int    `json:"dklen"`
+	N     int    `json:"n"`
+	P     int    `json:"p"`
+	R     int    `json:"r"`
+	Salt  string `json:"salt"`
+}
+
+const (
+	defaultScryptN     = 1 << 14 // 16384，兼顾安全性与 CLI 启动速度
+	defaultScryptR     = 8
+	defaultScryptP     = 1
+	defaultScryptDKLen = 32
+)
+
+// SaveEncryptedKeyFile 使用 Web3 Keystore V3（scrypt + AES-128-CTR + Keccak-256 MAC）将私钥加密并写入文件（0600 权限）。
+func SaveEncryptedKeyFile(path string, pk PrivateKey, password string) error {
+	if pk.key == nil {
+		return errors.New("nil private key")
+	}
+	if password == "" {
+		return errors.New("password must not be empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+
+	salt := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return err
+	}
+	iv := make([]byte, aes.BlockSize)
+	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+		return err
+	}
+
+	derivedKey, err := scrypt.Key([]byte(password), salt, defaultScryptN, defaultScryptR, defaultScryptP, defaultScryptDKLen)
+	if err != nil {
+		return fmt.Errorf("derive scrypt key: %w", err)
+	}
+
+	block, err := aes.NewCipher(derivedKey[:16])
+	if err != nil {
+		return err
+	}
+	plain := pk.key.Serialize()
+	cipherText := make([]byte, len(plain))
+	cipher.NewCTR(block, iv).XORKeyStream(cipherText, plain)
+	mac := Keccak256(derivedKey[16:32], cipherText)
+
+	ekf := EncryptedKeyFile{
+		Version: 3,
+		Address: strings.TrimPrefix(pk.PublicKey().Address().Hex(), "0x"),
+		Crypto: EncryptedKeyCryptoV3{
+			Cipher:     "aes-128-ctr",
+			CipherText: hex.EncodeToString(cipherText),
+			CipherParams: KeyCipherParams{
+				IV: hex.EncodeToString(iv),
+			},
+			KDF: "scrypt",
+			KDFParams: KeyScryptKDFParams{
+				DKLen: defaultScryptDKLen,
+				N:     defaultScryptN,
+				P:     defaultScryptP,
+				R:     defaultScryptR,
+				Salt:  hex.EncodeToString(salt),
+			},
+			MAC: hex.EncodeToString(mac[:]),
+		},
+	}
+
+	raw, err := json.MarshalIndent(ekf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0o600)
+}
+
+// IsEncryptedKeyFile 判断磁盘上的密钥文件是否为 Web3 Keystore V3 加密格式。
+func IsEncryptedKeyFile(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	var probe struct {
+		Version int              `json:"version"`
+		Crypto  *json.RawMessage `json:"crypto"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return false, fmt.Errorf("parse keyfile %s: %w", path, err)
+	}
+	return probe.Version == 3 && probe.Crypto != nil && len(*probe.Crypto) > 0, nil
+}
+
+// LoadEncryptedKeyFile 解密 Web3 Keystore V3 密钥文件并返回 secp256k1 私钥（密码错误或密文被篡改时返回错误）。
+func LoadEncryptedKeyFile(path, password string) (PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	var ekf EncryptedKeyFile
+	if err := json.Unmarshal(data, &ekf); err != nil {
+		return PrivateKey{}, fmt.Errorf("parse encrypted keyfile %s: %w", path, err)
+	}
+	if ekf.Version != 3 {
+		return PrivateKey{}, fmt.Errorf("unsupported keystore version %d", ekf.Version)
+	}
+	if ekf.Crypto.KDF != "scrypt" {
+		return PrivateKey{}, fmt.Errorf("unsupported kdf %q", ekf.Crypto.KDF)
+	}
+	if ekf.Crypto.Cipher != "aes-128-ctr" {
+		return PrivateKey{}, fmt.Errorf("unsupported cipher %q", ekf.Crypto.Cipher)
+	}
+
+	salt, err := hex.DecodeString(ekf.Crypto.KDFParams.Salt)
+	if err != nil {
+		return PrivateKey{}, fmt.Errorf("decode salt: %w", err)
+	}
+	iv, err := hex.DecodeString(ekf.Crypto.CipherParams.IV)
+	if err != nil || len(iv) != aes.BlockSize {
+		return PrivateKey{}, errors.New("invalid cipher iv")
+	}
+	cipherText, err := hex.DecodeString(ekf.Crypto.CipherText)
+	if err != nil || len(cipherText) != 32 {
+		return PrivateKey{}, errors.New("invalid ciphertext")
+	}
+	wantMAC, err := hex.DecodeString(ekf.Crypto.MAC)
+	if err != nil || len(wantMAC) != 32 {
+		return PrivateKey{}, errors.New("invalid mac")
+	}
+
+	p := ekf.Crypto.KDFParams
+	if p.DKLen < 32 {
+		return PrivateKey{}, fmt.Errorf("invalid scrypt dklen %d", p.DKLen)
+	}
+	derivedKey, err := scrypt.Key([]byte(password), salt, p.N, p.R, p.P, p.DKLen)
+	if err != nil {
+		return PrivateKey{}, fmt.Errorf("derive scrypt key: %w", err)
+	}
+	gotMAC := Keccak256(derivedKey[16:32], cipherText)
+	if subtle.ConstantTimeCompare(gotMAC[:], wantMAC) != 1 {
+		return PrivateKey{}, errors.New("could not decrypt key with given password (mac mismatch)")
+	}
+
+	block, err := aes.NewCipher(derivedKey[:16])
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	plain := make([]byte, len(cipherText))
+	cipher.NewCTR(block, iv).XORKeyStream(plain, cipherText)
+	pk, err := PrivateKeyFromHex(hex.EncodeToString(plain))
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	if ekf.Address != "" {
+		wantAddr := strings.ToLower(strings.TrimPrefix(ekf.Address, "0x"))
+		gotAddr := strings.ToLower(strings.TrimPrefix(pk.PublicKey().Address().Hex(), "0x"))
+		if wantAddr != gotAddr {
+			return PrivateKey{}, fmt.Errorf("decrypted address mismatch: got %s, want %s", gotAddr, wantAddr)
+		}
+	}
+	return pk, nil
 }
 
 // PublicKey 从私钥派生并返回 33 字节压缩格式的 secp256k1 公钥。

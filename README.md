@@ -1,5 +1,9 @@
 # duanBlock (go-blockChain)
 
+[English](README.en.md) | [中文](README.md)
+
+[![CI](https://github.com/yinfengjiujian/go-blockchain/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/go-blockchain/actions/workflows/ci.yml)
+
 基于 **Go** 实现的轻量级 **PoA（权威证明）区块链系统**，原生兼容 **以太坊钱包（MetaMask 等）** 与 **ERC-20 标准接口**，内置 `bbolt` 增量持久化存储、P2P TCP 组网与分页同步、水龙头以及 Web 钱包控制台与区块浏览器。
 
 ---

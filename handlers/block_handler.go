@@ -306,6 +306,11 @@ func intoJSONBlock(block *core.Block, bc *core.BlockChain) Block {
 		}
 	}
 
+	sigStr := ""
+	if block.Signature != nil {
+		sigStr = block.Signature.String()
+	}
+
 	return Block{
 		Hash:          block.HashBlock(core.BlockHasher{}).Hex(),
 		Version:       block.Header.Version,
@@ -314,7 +319,7 @@ func intoJSONBlock(block *core.Block, bc *core.BlockChain) Block {
 		PrevBlockHash: block.PrevBlockHash.Hex(),
 		Timestamp:     block.Header.Timestamp,
 		Validator:     block.Validator.Address().Hex(),
-		Signature:     block.Signature.String(),
+		Signature:     sigStr,
 		TxResponse:    txResponse,
 		Transactions:  summaries,
 	}

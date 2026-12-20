@@ -2,6 +2,8 @@ package crypto
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,4 +67,36 @@ func TestSignDataVerifyFail(t *testing.T) {
 	otherPublicKey := otherPrivaKey.PublicKey()
 
 	assert.False(t, sign.Verify(otherPublicKey, msg))
+}
+
+func TestEncryptedKeyFileRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "validator.json")
+	plainPath := filepath.Join(dir, "plain.json")
+	pk := GeneratePrivateKey()
+
+	require.Error(t, SaveEncryptedKeyFile(path, pk, ""))
+	require.NoError(t, SaveEncryptedKeyFile(path, pk, "s3cr3t-pass"))
+	require.NoError(t, SaveKeyFile(plainPath, pk))
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	enc, err := IsEncryptedKeyFile(path)
+	require.NoError(t, err)
+	assert.True(t, enc)
+
+	encPlain, err := IsEncryptedKeyFile(plainPath)
+	require.NoError(t, err)
+	assert.False(t, encPlain)
+
+	loaded, err := LoadEncryptedKeyFile(path, "s3cr3t-pass")
+	require.NoError(t, err)
+	assert.Equal(t, pk.Hex(), loaded.Hex())
+	assert.Equal(t, pk.PublicKey().Address(), loaded.PublicKey().Address())
+
+	_, err = LoadEncryptedKeyFile(path, "wrong-pass")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mac mismatch")
 }

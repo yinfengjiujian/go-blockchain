@@ -684,7 +684,26 @@ func runSendTx(apiURL string, senderKey crypto.PrivateKey, toAddr types.Address,
 	weiFloat := new(big.Float).Mul(big.NewFloat(amountDUAN), new(big.Float).SetInt(ethDecimals18()))
 	weiVal, _ := weiFloat.Int(nil)
 
-	chainID := big.NewInt(13370)
+	statusResp, err := http.Get(fmt.Sprintf("%s/status", apiURL))
+	if err != nil {
+		return fmt.Errorf("query node status: %w", err)
+	}
+	defer statusResp.Body.Close()
+	if statusResp.StatusCode >= 300 {
+		body, _ := io.ReadAll(statusResp.Body)
+		return fmt.Errorf("query status HTTP %d: %s", statusResp.StatusCode, string(body))
+	}
+	var status struct {
+		ChainID uint64 `json:"chainId"`
+	}
+	if err := json.NewDecoder(statusResp.Body).Decode(&status); err != nil {
+		return fmt.Errorf("decode status: %w", err)
+	}
+	if status.ChainID == 0 {
+		return fmt.Errorf("node returned invalid chainId=0")
+	}
+
+	chainID := new(big.Int).SetUint64(status.ChainID)
 	tx := &core.Transaction{
 		ChainID:  chainID,
 		Nonce:    acc.Nonce,
